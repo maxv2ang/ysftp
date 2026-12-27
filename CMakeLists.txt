@@ -26,8 +26,12 @@ add_library(ysftp_core STATIC
   src/ssh/libssh2_error.cpp
   src/ssh/sftp_client.cpp
   src/ssh/ssh_session.cpp
+  src/transfer/conflict.cpp
   src/transfer/connection.cpp
+  src/transfer/progress.cpp
+  src/util/checksum.cpp
   src/util/path_util.cpp
+  src/util/signal_handler.cpp
   src/version.cpp
 )
 
@@ -99,9 +103,12 @@ if(YSFTP_BUILD_TESTS)
   find_package(GTest REQUIRED)
 
   add_executable(ysftp_tests
+    tests/checksum_test.cpp
     tests/config_test.cpp
+    tests/conflict_test.cpp
     tests/libssh2_error_test.cpp
     tests/path_util_test.cpp
+    tests/progress_test.cpp
     tests/smoke_test.cpp
   )
   target_link_libraries(ysftp_tests

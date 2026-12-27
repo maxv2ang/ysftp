@@ -12,15 +12,30 @@
 #include "ysftp/config/config.h"
 #include "ysftp/ssh/sftp_client.h"
 #include "ysftp/ssh/ssh_session.h"
+#include "ysftp/transfer/progress.h"
 
 namespace ysftp {
+
+struct TransferOptions {
+    ConflictPolicy on_exists = defaults::kConflictPolicy;
+    bool atomic_write = defaults::kAtomicWrite;
+    bool preserve_mtime = defaults::kPreserveMtime;
+    bool preserve_mode = defaults::kPreserveMode;
+    bool compute_sha256 = false;
+    ProgressReporter* progress = nullptr;  // Optional non-owning observer.
+};
 
 struct TransferResult {
     std::string server_name;
     TransferAction action = TransferAction::kUpload;
     std::string local_path;
     std::string remote_path;
+    std::uint64_t total_bytes = 0;
     std::uint64_t bytes_transferred = 0;
+    std::uint64_t resumed_from = 0;
+    bool skipped = false;
+    std::string skip_reason;
+    std::string sha256;
     absl::Duration elapsed = absl::ZeroDuration();
     absl::Status status;
 };
@@ -45,10 +60,12 @@ public:
     void Close();
 
     // Uploads a single local file to the remote destination (empty or directory path supported).
-    TransferResult PutFile(absl::string_view local_path, absl::string_view remote_path);
+    TransferResult PutFile(absl::string_view local_path, absl::string_view remote_path,
+                           const TransferOptions& options = {});
 
     // Downloads a single remote file to the local destination (empty or directory path supported).
-    TransferResult GetFile(absl::string_view remote_path, absl::string_view local_path);
+    TransferResult GetFile(absl::string_view remote_path, absl::string_view local_path,
+                           const TransferOptions& options = {});
 
 private:
     std::vector<char>& AcquireIoBuffer();

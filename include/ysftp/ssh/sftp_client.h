@@ -48,12 +48,16 @@ public:
 
     absl::StatusOr<FileAttributes> Fstat();
 
+    // Sets modification (and access) time on the open remote file handle via fsetstat.
+    absl::Status SetModTime(std::uint64_t mtime);
+
     absl::Status Close();
 
 private:
     friend class SftpClient;
 
     SftpHandle(SshSession* session, LIBSSH2_SFTP* sftp, LIBSSH2_SFTP_HANDLE* handle);
+    absl::Status CloseWithTimeout(absl::Duration timeout);
 
     SshSession* session_ = nullptr;
     LIBSSH2_SFTP* sftp_ = nullptr;

@@ -43,7 +43,7 @@ SftpHandle::SftpHandle(SshSession* session, LIBSSH2_SFTP* sftp, LIBSSH2_SFTP_HAN
     : session_(session), sftp_(sftp), handle_(handle) {}
 
 SftpHandle::~SftpHandle() {
-    Close().IgnoreError();
+    CloseWithTimeout(absl::Seconds(2)).IgnoreError();
 }
 
 SftpHandle::SftpHandle(SftpHandle&& other) noexcept
@@ -55,7 +55,7 @@ SftpHandle::SftpHandle(SftpHandle&& other) noexcept
 
 SftpHandle& SftpHandle::operator=(SftpHandle&& other) noexcept {
     if (this != &other) {
-        Close().IgnoreError();
+        CloseWithTimeout(absl::Seconds(2)).IgnoreError();
         session_ = other.session_;
         sftp_ = other.sftp_;
         handle_ = other.handle_;
@@ -148,7 +148,43 @@ absl::StatusOr<FileAttributes> SftpHandle::Fstat() {
     }
 }
 
+absl::Status SftpHandle::SetModTime(std::uint64_t mtime) {
+    if (handle_ == nullptr || session_ == nullptr) {
+        return absl::FailedPreconditionError("SFTP handle is closed");
+    }
+    LIBSSH2_SFTP_ATTRIBUTES attrs{};
+    attrs.flags = LIBSSH2_SFTP_ATTR_ACMODTIME;
+    attrs.atime = static_cast<unsigned long>(mtime);
+    attrs.mtime = static_cast<unsigned long>(mtime);
+
+    const absl::Time deadline = absl::Now() + session_->io_timeout();
+    for (;;) {
+        const int rc = libssh2_sftp_fsetstat(handle_, &attrs);
+        if (rc == 0) {
+            return absl::OkStatus();
+        }
+        if (rc == LIBSSH2_ERROR_EAGAIN) {
+            const absl::Duration rem = deadline - absl::Now();
+            if (rem <= absl::ZeroDuration()) {
+                return absl::DeadlineExceededError("SFTP fsetstat timed out");
+            }
+            absl::Status wait = session_->WaitSocket(rem);
+            if (!wait.ok()) {
+                return wait;
+            }
+            continue;
+        }
+        return SftpError(sftp_, session_->raw(), "SFTP fsetstat failed");
+    }
+}
+
 absl::Status SftpHandle::Close() {
+    const absl::Duration timeout =
+        session_ != nullptr ? session_->io_timeout() : defaults::kIoTimeout;
+    return CloseWithTimeout(timeout);
+}
+
+absl::Status SftpHandle::CloseWithTimeout(absl::Duration timeout) {
     if (handle_ == nullptr) {
         return absl::OkStatus();
     }
@@ -157,7 +193,7 @@ absl::Status SftpHandle::Close() {
     if (session_ == nullptr) {
         return absl::OkStatus();
     }
-    const absl::Time deadline = absl::Now() + session_->io_timeout();
+    const absl::Time deadline = absl::Now() + timeout;
     for (;;) {
         const int rc = libssh2_sftp_close_handle(h);
         if (rc == 0) {
