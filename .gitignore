@@ -1,0 +1,28 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Reference codebases & local design docs (not part of ysftp repository)
+references/
+docs/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+
+# Local secrets & temporary test artifacts
+*.secret.yaml
+*.local.yaml
+*.key
+*.pem
+*.part
+*.ysftp.part
