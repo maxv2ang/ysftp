@@ -30,6 +30,8 @@ add_library(ysftp_core STATIC
   src/transfer/connection.cpp
   src/transfer/progress.cpp
   src/util/checksum.cpp
+  src/util/glob.cpp
+  src/util/local_walk.cpp
   src/util/path_util.cpp
   src/util/signal_handler.cpp
   src/version.cpp
@@ -58,6 +60,7 @@ target_link_libraries(ysftp_core
     absl::flags_parse
     absl::flat_hash_map
     absl::flat_hash_set
+    absl::inlined_vector
     absl::log
     absl::log_initialize
     absl::span
@@ -106,7 +109,9 @@ if(YSFTP_BUILD_TESTS)
     tests/checksum_test.cpp
     tests/config_test.cpp
     tests/conflict_test.cpp
+    tests/glob_test.cpp
     tests/libssh2_error_test.cpp
+    tests/local_walk_test.cpp
     tests/path_util_test.cpp
     tests/progress_test.cpp
     tests/smoke_test.cpp

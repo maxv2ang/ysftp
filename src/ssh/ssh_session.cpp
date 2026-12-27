@@ -17,6 +17,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "ysftp/ssh/libssh2_error.h"
+#include "ysftp/util/path_util.h"
 
 namespace ysftp {
 
@@ -221,19 +222,20 @@ void KeyboardInteractiveCallback(const char* /*name*/, int /*name_len*/,
     }
 }
 
-absl::Status TryPublicKeyAuth(SshSession& ssh, const ServerConfig& server, absl::Time deadline) {
-    const std::string& priv_key = *server.private_key;
+absl::Status TryPublicKeyFileAuth(SshSession& ssh, absl::string_view user,
+                                  const std::string& priv_key, const char* passphrase,
+                                  absl::Time deadline) {
     const std::string pub_candidate = absl::StrCat(priv_key, ".pub");
     std::error_code ec;
     const bool has_pub = std::filesystem::exists(pub_candidate, ec) && !ec;
     const char* pub_path = has_pub ? pub_candidate.c_str() : nullptr;
-    const char* passphrase = server.passphrase.has_value() ? server.passphrase->c_str() : nullptr;
 
     for (;;) {
         const int rc = libssh2_userauth_publickey_fromfile_ex(
-            ssh.raw(), server.user.data(), static_cast<unsigned int>(server.user.size()), pub_path,
+            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()), pub_path,
             priv_key.c_str(), passphrase);
         if (rc == 0) {
+            VLOG(1) << "Authenticated using public key: " << priv_key;
             return absl::OkStatus();
         }
         if (rc == LIBSSH2_ERROR_EAGAIN) {
@@ -247,6 +249,41 @@ absl::Status TryPublicKeyAuth(SshSession& ssh, const ServerConfig& server, absl:
     }
 }
 
+absl::Status TryDefaultKeyFilesAuth(SshSession& ssh, const ServerConfig& server,
+                                    absl::Time deadline) {
+    constexpr absl::string_view kDefaultKeys[] = {
+        "~/.ssh/id_ed25519",
+        "~/.ssh/id_ecdsa",
+        "~/.ssh/id_rsa",
+    };
+    absl::Status last_error = absl::UnauthenticatedError("No default SSH key accepted by server");
+    for (absl::string_view key_tpl : kDefaultKeys) {
+        const std::string key_path = ExpandLocalTilde(key_tpl);
+        std::error_code ec;
+        if (!std::filesystem::exists(key_path, ec) || ec) {
+            continue;
+        }
+        absl::Status st =
+            TryPublicKeyFileAuth(ssh, server.user, key_path, /*passphrase=*/nullptr, deadline);
+        if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
+            return st;
+        }
+        last_error = st;
+    }
+    return last_error;
+}
+
+absl::Status WaitLocalAgentRetry(const SshSession& ssh, absl::Time deadline, absl::string_view op) {
+    if (ssh.cancel_token() != nullptr && ssh.cancel_token()->HasBeenNotified()) {
+        return absl::CancelledError(absl::StrCat(op, " cancelled"));
+    }
+    if (absl::Now() >= deadline) {
+        return absl::DeadlineExceededError(absl::StrCat(op, " timed out"));
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+    return absl::OkStatus();
+}
+
 absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Time deadline) {
     LIBSSH2_AGENT* agent = libssh2_agent_init(ssh.raw());
     if (agent == nullptr) {
@@ -254,12 +291,34 @@ absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Tim
     }
     auto free_agent = absl::MakeCleanup([agent] { libssh2_agent_free(agent); });
 
-    if (libssh2_agent_connect(agent) != 0) {
+    for (;;) {
+        const int rc = libssh2_agent_connect(agent);
+        if (rc == 0) {
+            break;
+        }
+        if (rc == LIBSSH2_ERROR_EAGAIN) {
+            absl::Status wait = WaitLocalAgentRetry(ssh, deadline, "SSH agent connect");
+            if (!wait.ok()) {
+                return wait;
+            }
+            continue;
+        }
         return absl::UnavailableError("Could not connect to ssh-agent");
     }
     auto disconnect_agent = absl::MakeCleanup([agent] { libssh2_agent_disconnect(agent); });
 
-    if (libssh2_agent_list_identities(agent) != 0) {
+    for (;;) {
+        const int rc = libssh2_agent_list_identities(agent);
+        if (rc == 0) {
+            break;
+        }
+        if (rc == LIBSSH2_ERROR_EAGAIN) {
+            absl::Status wait = WaitLocalAgentRetry(ssh, deadline, "SSH agent list identities");
+            if (!wait.ok()) {
+                return wait;
+            }
+            continue;
+        }
         return absl::UnavailableError("Could not list ssh-agent identities");
     }
 
@@ -270,6 +329,7 @@ absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Tim
         for (;;) {
             const int rc = libssh2_agent_userauth(agent, server.user.c_str(), identity);
             if (rc == 0) {
+                VLOG(1) << "Authenticated using ssh-agent identity";
                 return absl::OkStatus();
             }
             if (rc == LIBSSH2_ERROR_EAGAIN) {
@@ -360,7 +420,10 @@ absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Tim
         absl::StrCat("Authentication failed for ", server.user, "@", server.host));
 
     if (server.private_key.has_value() && MethodOffered(offered_methods, "publickey")) {
-        absl::Status st = TryPublicKeyAuth(ssh, server, deadline);
+        const char* passphrase =
+            server.passphrase.has_value() ? server.passphrase->c_str() : nullptr;
+        absl::Status st =
+            TryPublicKeyFileAuth(ssh, server.user, *server.private_key, passphrase, deadline);
         if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
             return st;
         }
@@ -369,11 +432,16 @@ absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Tim
 
     if (!server.private_key.has_value() && !server.password.has_value() &&
         MethodOffered(offered_methods, "publickey")) {
-        absl::Status st = TryAgentAuth(ssh, server, deadline);
-        if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
-            return st;
+        absl::Status agent_st = TryAgentAuth(ssh, server, deadline);
+        if (agent_st.ok() || absl::IsCancelled(agent_st) || absl::IsDeadlineExceeded(agent_st)) {
+            return agent_st;
         }
-        last_error = st;
+        absl::Status default_key_st = TryDefaultKeyFilesAuth(ssh, server, deadline);
+        if (default_key_st.ok() || absl::IsCancelled(default_key_st) ||
+            absl::IsDeadlineExceeded(default_key_st)) {
+            return default_key_st;
+        }
+        last_error = default_key_st;
     }
 
     if (server.password.has_value()) {

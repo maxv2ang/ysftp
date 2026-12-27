@@ -21,7 +21,10 @@ struct TransferOptions {
     bool atomic_write = defaults::kAtomicWrite;
     bool preserve_mtime = defaults::kPreserveMtime;
     bool preserve_mode = defaults::kPreserveMode;
+    bool follow_symlinks = defaults::kFollowSymlinks;
     bool compute_sha256 = false;
+    std::vector<std::string> include;
+    std::vector<std::string> exclude;
     ProgressReporter* progress = nullptr;  // Optional non-owning observer.
 };
 
@@ -67,8 +70,18 @@ public:
     TransferResult GetFile(absl::string_view remote_path, absl::string_view local_path,
                            const TransferOptions& options = {});
 
+    // Automatically uploads either a single file or a directory recursively (applying filters).
+    std::vector<TransferResult> PutPath(absl::string_view local_path, absl::string_view remote_path,
+                                        const TransferOptions& options = {});
+
+    // Automatically downloads either a single file or a directory recursively (applying filters).
+    std::vector<TransferResult> GetPath(absl::string_view remote_path, absl::string_view local_path,
+                                        const TransferOptions& options = {});
+
 private:
     std::vector<char>& AcquireIoBuffer();
+    std::string ResolveRemoteDirectoryRoot(absl::string_view remote_path,
+                                           absl::string_view fallback_dir_name) const;
 
     ServerConfig server_;
     const absl::Notification* cancel_ = nullptr;

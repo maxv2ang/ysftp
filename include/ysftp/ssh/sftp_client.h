@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -24,6 +26,11 @@ struct FileAttributes {
     bool is_dir = false;
     bool is_regular = false;
     bool is_symlink = false;
+};
+
+struct DirEntry {
+    std::string name;
+    FileAttributes attrs;
 };
 
 // RAII wrapper for an open SFTP file handle. Must not outlive its SftpClient / SshSession.
@@ -86,6 +93,7 @@ public:
 
     absl::Status Mkdir(absl::string_view path, long mode = defaults::kDefaultRemoteDirMode);
     absl::Status EnsureDir(absl::string_view path, long mode = defaults::kDefaultRemoteDirMode);
+    absl::StatusOr<std::vector<DirEntry>> ListDir(absl::string_view path);
     absl::Status Unlink(absl::string_view path);
     absl::Status Rename(absl::string_view src, absl::string_view dst);
 
@@ -96,6 +104,7 @@ private:
 
     SshSession* session_ = nullptr;
     LIBSSH2_SFTP* sftp_ = nullptr;
+    absl::flat_hash_set<std::string> known_dirs_;
 };
 
 }  // namespace ysftp

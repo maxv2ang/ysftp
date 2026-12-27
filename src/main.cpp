@@ -1,4 +1,6 @@
 #include <csignal>
+#include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -16,6 +18,7 @@
 #include "ysftp/config/defaults.h"
 #include "ysftp/transfer/connection.h"
 #include "ysftp/transfer/progress.h"
+#include "ysftp/util/local_walk.h"
 #include "ysftp/util/path_util.h"
 #include "ysftp/util/signal_handler.h"
 #include "ysftp/version.h"
@@ -37,6 +40,32 @@ constexpr int kExitConfigError = 1;
 constexpr int kExitConnectAuthError = 2;
 constexpr int kExitTransferError = 3;
 constexpr int kExitInterrupted = 130;
+
+struct ServerSummary {
+    int succeeded = 0;
+    int skipped = 0;
+    int failed = 0;
+    std::uint64_t bytes_transferred = 0;
+    absl::Duration elapsed = absl::ZeroDuration();
+};
+
+void PrintPerServerSummary(const std::vector<std::string>& server_order,
+                           const absl::flat_hash_map<std::string, ServerSummary>& per_server) {
+    if (per_server.size() <= 1) {
+        return;
+    }
+    std::cout << "Per-server summary:\n";
+    for (const std::string& name : server_order) {
+        const auto it = per_server.find(name);
+        if (it == per_server.end()) {
+            continue;
+        }
+        const ServerSummary& s = it->second;
+        std::cout << absl::StrFormat(
+            "  %-16s ok=%d  skip=%d  fail=%d  bytes=%s  time=%.2fs\n", name, s.succeeded, s.skipped,
+            s.failed, ysftp::FormatBytes(s.bytes_transferred), absl::ToDoubleSeconds(s.elapsed));
+    }
+}
 
 }  // namespace
 
@@ -112,12 +141,33 @@ int main(int argc, char* argv[]) {
     }
 
     if (dry_run) {
-        std::cout << "[dry-run] Planned " << plan.size() << " transfer(s):\n";
+        std::cout << "[dry-run] Planned " << plan.size() << " transfer task(s):\n";
         for (const PlannedRun& item : plan) {
             std::cout << "  [" << item.server->name << "] " << item.task->name << ": "
                       << ysftp::ToString(item.task->action) << " " << item.task->from << " -> "
                       << (item.resolved_to.empty() ? "<default>" : item.resolved_to)
                       << " (on_exists=" << ysftp::ToString(item.task->on_exists) << ")\n";
+            if (item.task->action == ysftp::TransferAction::kUpload) {
+                const std::string expanded_src = ysftp::ExpandLocalTilde(item.task->from);
+                std::error_code ec;
+                if (std::filesystem::is_directory(expanded_src, ec) && !ec) {
+                    ysftp::LocalWalkOptions walk_opts;
+                    walk_opts.include = item.task->include;
+                    walk_opts.exclude = item.task->exclude;
+                    const ysftp::LocalWalkResult walk =
+                        ysftp::WalkLocalDirectory(expanded_src, walk_opts);
+                    for (const ysftp::LocalWalkEntry& entry : walk.entries) {
+                        if (entry.is_empty_dir) {
+                            std::cout << "      + " << entry.rel_posix << "/ (empty dir)\n";
+                        } else {
+                            std::cout << "      + " << entry.rel_posix << '\n';
+                        }
+                    }
+                    for (const ysftp::LocalWalkError& err : walk.errors) {
+                        std::cerr << "      ! " << err.status.message() << '\n';
+                    }
+                }
+            }
         }
         return kExitOk;
     }
@@ -127,6 +177,7 @@ int main(int argc, char* argv[]) {
     const bool compute_sha256 = absl::GetFlag(FLAGS_sha256);
 
     absl::flat_hash_map<std::string, std::unique_ptr<ysftp::SftpConnection>> connections;
+    absl::flat_hash_map<std::string, ServerSummary> per_server;
     int succeeded = 0;
     int skipped = 0;
     int failed = 0;
@@ -138,6 +189,7 @@ int main(int argc, char* argv[]) {
             break;
         }
 
+        ServerSummary& srv_summary = per_server[item.server->name];
         auto& conn = connections[item.server->name];
         if (!conn) {
             conn = std::make_unique<ysftp::SftpConnection>(*item.server,
@@ -150,6 +202,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             ++failed;
+            ++srv_summary.failed;
             saw_connect_auth_error = true;
             std::cerr << absl::StrFormat("[FAIL] [%s] %s (connect): %s\n", item.server->name,
                                          item.task->name, connect_status.message());
@@ -159,57 +212,68 @@ int main(int argc, char* argv[]) {
         ysftp::TransferOptions opts;
         opts.on_exists = item.task->on_exists;
         opts.compute_sha256 = compute_sha256;
+        opts.include = item.task->include;
+        opts.exclude = item.task->exclude;
         opts.progress = &progress;
 
-        ysftp::TransferResult res = (item.task->action == ysftp::TransferAction::kUpload)
-                                        ? conn->PutFile(item.task->from, item.resolved_to, opts)
-                                        : conn->GetFile(item.task->from, item.resolved_to, opts);
+        std::vector<ysftp::TransferResult> results =
+            (item.task->action == ysftp::TransferAction::kUpload)
+                ? conn->PutPath(item.task->from, item.resolved_to, opts)
+                : conn->GetPath(item.task->from, item.resolved_to, opts);
 
-        if (absl::IsCancelled(res.status) || signal_watcher.interrupted()) {
-            break;
-        }
-
-        if (res.status.ok()) {
-            const std::string& src_display =
-                res.action == ysftp::TransferAction::kUpload ? res.local_path : res.remote_path;
-            const std::string& dst_display =
-                res.action == ysftp::TransferAction::kUpload ? res.remote_path : res.local_path;
-
-            if (res.skipped) {
-                ++skipped;
-                std::cout << absl::StrFormat("[SKIP] [%s] %s: %s -> %s (%s)\n", res.server_name,
-                                             ysftp::ToString(res.action), src_display, dst_display,
-                                             res.skip_reason);
-            } else {
-                ++succeeded;
-                const double secs = absl::ToDoubleSeconds(res.elapsed);
-                std::string extra;
-                if (res.resumed_from > 0) {
-                    absl::StrAppendFormat(&extra, ", resumed from %s",
-                                          ysftp::FormatBytes(res.resumed_from));
-                }
-                if (!res.sha256.empty()) {
-                    absl::StrAppendFormat(&extra, ", sha256=%s", res.sha256);
-                }
-                std::cout << absl::StrFormat(
-                    "[OK] [%s] %s: %s -> %s (%s in %.2fs%s)\n", res.server_name,
-                    ysftp::ToString(res.action), src_display, dst_display,
-                    ysftp::FormatBytes(res.bytes_transferred), secs, extra);
+        for (const ysftp::TransferResult& res : results) {
+            if (absl::IsCancelled(res.status) || signal_watcher.interrupted()) {
+                break;
             }
-        } else {
-            ++failed;
-            saw_transfer_error = true;
-            std::cerr << absl::StrFormat("[FAIL] [%s] %s (%s): %s\n", res.server_name,
-                                         item.task->name, ysftp::ToString(res.action),
-                                         res.status.message());
+            srv_summary.elapsed += res.elapsed;
+
+            if (res.status.ok()) {
+                const std::string& src_display =
+                    res.action == ysftp::TransferAction::kUpload ? res.local_path : res.remote_path;
+                const std::string& dst_display =
+                    res.action == ysftp::TransferAction::kUpload ? res.remote_path : res.local_path;
+
+                if (res.skipped) {
+                    ++skipped;
+                    ++srv_summary.skipped;
+                    std::cout << absl::StrFormat("[SKIP] [%s] %s: %s -> %s (%s)\n", res.server_name,
+                                                 ysftp::ToString(res.action), src_display,
+                                                 dst_display, res.skip_reason);
+                } else {
+                    ++succeeded;
+                    ++srv_summary.succeeded;
+                    srv_summary.bytes_transferred += res.bytes_transferred;
+                    const double secs = absl::ToDoubleSeconds(res.elapsed);
+                    std::string extra;
+                    if (res.resumed_from > 0) {
+                        absl::StrAppendFormat(&extra, ", resumed from %s",
+                                              ysftp::FormatBytes(res.resumed_from));
+                    }
+                    if (!res.sha256.empty()) {
+                        absl::StrAppendFormat(&extra, ", sha256=%s", res.sha256);
+                    }
+                    std::cout << absl::StrFormat(
+                        "[OK] [%s] %s: %s -> %s (%s in %.2fs%s)\n", res.server_name,
+                        ysftp::ToString(res.action), src_display, dst_display,
+                        ysftp::FormatBytes(res.bytes_transferred), secs, extra);
+                }
+            } else {
+                ++failed;
+                ++srv_summary.failed;
+                saw_transfer_error = true;
+                std::cerr << absl::StrFormat("[FAIL] [%s] %s (%s): %s\n", res.server_name,
+                                             item.task->name, ysftp::ToString(res.action),
+                                             res.status.message());
+            }
         }
     }
 
+    PrintPerServerSummary(config->server_order, per_server);
+
     if (signal_watcher.interrupted()) {
         std::cerr << absl::StrFormat(
-            "Interrupted by signal. Summary: %d succeeded, %d skipped, "
-            "%d failed\n",
-            succeeded, skipped, failed);
+            "Interrupted by signal. Summary: %d succeeded, %d skipped, %d failed\n", succeeded,
+            skipped, failed);
         return kExitInterrupted;
     }
 
