@@ -6,7 +6,7 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/string_view.h"
-#include "version.h"
+#include "ysftp/version.h"
 
 namespace {
 

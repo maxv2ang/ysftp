@@ -1,0 +1,30 @@
+# Example ysftp configuration (beginner-friendly minimal style)
+# Run: ./build/ysftp --config=configs/example.yaml
+
+servers:
+  web1:
+    host: 127.0.0.1
+    port: 22
+    user: deploy
+    key: ~/.ssh/id_ed25519          # Ed25519 / RSA / ECDSA private key
+    # password: "plain_password"    # Plaintext password is also supported
+    # password_env: WEB1_PASSWORD   # Or read password from an environment variable
+    # host_key: accept_new          # accept_new (default) | strict | skip
+
+  web2:
+    host: 192.168.1.102
+    user: ops
+    password_env: WEB2_PASSWORD
+
+tasks:
+  - name: upload-release
+    servers: [web1, web2]           # Single server: 'server: web1', or 'servers: all'
+    action: upload                  # upload | download
+    from: ./dist/app.tar.gz
+    to: /opt/releases/              # Trailing '/' keeps the source filename
+
+  - name: fetch-log
+    server: web1
+    action: download
+    from: /var/log/app.log
+    to: ./logs/{server}/            # Expands to ./logs/web1/app.log

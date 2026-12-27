@@ -21,12 +21,19 @@ include(cmake/ThirdParty.cmake)
 # Core library (shared by ysftp CLI and unit tests)
 # ------------------------------------------------------------------------------
 add_library(ysftp_core STATIC
+  src/config/config.cpp
+  src/net/tcp_socket.cpp
+  src/ssh/libssh2_error.cpp
+  src/ssh/sftp_client.cpp
+  src/ssh/ssh_session.cpp
+  src/transfer/connection.cpp
+  src/util/path_util.cpp
   src/version.cpp
 )
 
 target_include_directories(ysftp_core
   PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
 target_compile_features(ysftp_core PUBLIC cxx_std_17)
@@ -41,6 +48,7 @@ target_link_libraries(ysftp_core
     OpenSSL::Crypto
     ZLIB::ZLIB
     yaml-cpp::yaml-cpp
+    absl::base
     absl::cleanup
     absl::flags
     absl::flags_parse
@@ -48,6 +56,7 @@ target_link_libraries(ysftp_core
     absl::flat_hash_set
     absl::log
     absl::log_initialize
+    absl::span
     absl::status
     absl::statusor
     absl::str_format
@@ -90,6 +99,9 @@ if(YSFTP_BUILD_TESTS)
   find_package(GTest REQUIRED)
 
   add_executable(ysftp_tests
+    tests/config_test.cpp
+    tests/libssh2_error_test.cpp
+    tests/path_util_test.cpp
     tests/smoke_test.cpp
   )
   target_link_libraries(ysftp_tests

@@ -22,7 +22,7 @@
 make build          # 仅编译发布二进制 build/ysftp（不依赖 GoogleTest）
 make test-build     # 仅编译单元测试 build/ysftp_tests
 make test           # 一条命令编译并运行全部单元测试
-make format         # 使用 .clang-format（4 空格缩进）格式化 src/ 和 tests/
+make format         # 使用 .clang-format（4 空格缩进）格式化 include/、src/ 和 tests/
 make format-check   # 仅检查代码格式（适合 CI）
 make static         # Linux musl 全静态单文件构建（输出 build-musl/ysftp）
 make clean          # 清理构建产物

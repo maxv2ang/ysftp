@@ -1,4 +1,4 @@
-#include "version.h"
+#include "ysftp/version.h"
 
 #include <libssh2.h>
 #include <openssl/crypto.h>

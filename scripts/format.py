@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format or verify C/C++ sources under src/ and tests/ using clang-format."""
+"""Format or verify C/C++ sources under include/, src/, and tests/ using clang-format."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SOURCE_DIRS = ("src", "tests")
+SOURCE_DIRS = ("include", "src", "tests")
 SOURCE_EXTS = {".h", ".hpp", ".c", ".cc", ".cpp"}
 
 
@@ -27,7 +27,7 @@ def collect_files(repo_root: Path) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Format C/C++ source files in src/ and tests/ with clang-format."
+        description="Format C/C++ source files in include/, src/, and tests/ with clang-format."
     )
     parser.add_argument(
         "--check",

@@ -26,7 +26,7 @@ help: ## Show available targets
 	@echo "  make build        - Build only the ysftp binary ($(BUILD_DIR)/ysftp)"
 	@echo "  make test-build   - Build only the unit test binary ($(BUILD_DIR)/ysftp_tests)"
 	@echo "  make test         - Build and run all unit tests via ctest"
-	@echo "  make format       - Format C/C++ files in src/ and tests/"
+	@echo "  make format       - Format C/C++ files in include/, src/, and tests/"
 	@echo "  make format-check - Verify code formatting without modifying files"
 	@echo "  make static       - Build full static Linux/musl binary ($(STATIC_BUILD_DIR)/ysftp)"
 	@echo "  make clean        - Remove build directories"
@@ -50,7 +50,7 @@ test-build: ## Build only the unit test executable (requires GoogleTest)
 test: test-build ## Build and run all unit tests
 	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
 
-format: ## Format C/C++ sources under src/ and tests/
+format: ## Format C/C++ sources under include/, src/, and tests/
 	$(PYTHON) scripts/format.py
 
 format-check: ## Check formatting without modifying files
