@@ -6,9 +6,9 @@
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
 #include "ysftp/util/glob.h"
+#include "ysftp/util/logger.h"
 
 namespace ysftp {
 
@@ -81,12 +81,12 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
             std::error_code st_ec;
             const std::filesystem::file_status sym_st = entry.symlink_status(st_ec);
             if (st_ec) {
-                VLOG(1) << "Skipping unreadable local entry " << entry.path().string() << ": "
-                        << st_ec.message();
+                YSFTP_LOG_DEBUG << "Skipping unreadable local entry " << entry.path().string()
+                                << ": " << st_ec.message();
                 continue;
             }
             if (std::filesystem::is_symlink(sym_st) && !options.follow_symlinks) {
-                VLOG(1) << "Skipping local symlink: " << entry.path().string();
+                YSFTP_LOG_DEBUG << "Skipping local symlink: " << entry.path().string();
                 continue;
             }
 
@@ -97,8 +97,8 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
             const std::filesystem::file_status st =
                 options.follow_symlinks ? entry.status(st_ec) : sym_st;
             if (st_ec) {
-                VLOG(1) << "Skipping broken/unreadable local entry " << entry.path().string()
-                        << ": " << st_ec.message();
+                YSFTP_LOG_DEBUG << "Skipping broken/unreadable local entry "
+                                << entry.path().string() << ": " << st_ec.message();
                 continue;
             }
 
@@ -109,8 +109,8 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
                 if (options.follow_symlinks) {
                     const std::string key = CanonicalKey(entry.path());
                     if (!visited_dirs.insert(key).second) {
-                        VLOG(1) << "Skipping cyclic local directory symlink: "
-                                << entry.path().string();
+                        YSFTP_LOG_DEBUG << "Skipping cyclic local directory symlink: "
+                                        << entry.path().string();
                         continue;
                     }
                 }

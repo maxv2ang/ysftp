@@ -3,11 +3,11 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <string>
 
 #include "absl/strings/str_format.h"
 #include "absl/time/clock.h"
+#include "ysftp/util/logger.h"
 
 namespace ysftp {
 
@@ -105,8 +105,7 @@ void ProgressReporter::EndItem() {
     }
     absl::MutexLock lock(mu_);
     if (is_tty_ && line_active_) {
-        std::fprintf(stderr, "\r\033[K");
-        std::fflush(stderr);
+        ClearTtyProgressLine();
         line_active_ = false;
     }
 }
@@ -125,12 +124,10 @@ void ProgressReporter::RenderLocked(absl::Time now, bool force) {
 
     const std::string line = FormatProgressLine(label_, transferred_bytes_, total_bytes_, speed);
     if (is_tty_) {
-        std::fprintf(stderr, "\r\033[K%s", line.c_str());
-        std::fflush(stderr);
+        WriteTtyProgressLine(line);
         line_active_ = true;
     } else {
-        std::fprintf(stderr, "[progress] %s\n", line.c_str());
-        std::fflush(stderr);
+        YSFTP_LOG_INFO << "[progress] " << line;
     }
 }
 

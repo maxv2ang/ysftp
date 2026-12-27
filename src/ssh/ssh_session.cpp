@@ -10,13 +10,13 @@
 
 #include "absl/base/call_once.h"
 #include "absl/cleanup/cleanup.h"
-#include "absl/log/log.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "ysftp/ssh/libssh2_error.h"
+#include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
 
 namespace ysftp {
@@ -81,8 +81,8 @@ int MapHostKeyTypeMask(int key_type) {
 absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
     const std::string fingerprint = FormatSha256Fingerprint(ssh.raw());
     if (server.host_key_policy == HostKeyPolicy::kSkip) {
-        LOG(WARNING) << "Skipping host key verification for " << server.host << ":" << server.port
-                     << " (" << fingerprint << ")";
+        YSFTP_LOG_WARN << "Skipping host key verification for " << server.host << ":" << server.port
+                       << " (" << fingerprint << ")";
         return absl::OkStatus();
     }
 
@@ -126,8 +126,8 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
 
     switch (check) {
         case LIBSSH2_KNOWNHOST_CHECK_MATCH:
-            VLOG(1) << "Host key verified for " << server.host << ":" << server.port << " ("
-                    << fingerprint << ")";
+            YSFTP_LOG_DEBUG << "Host key verified for " << server.host << ":" << server.port << " ("
+                            << fingerprint << ")";
             return absl::OkStatus();
 
         case LIBSSH2_KNOWNHOST_CHECK_MISMATCH:
@@ -164,13 +164,13 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
                 const int write_rc = libssh2_knownhost_writefile(
                     nh, server.known_hosts_file.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH);
                 if (write_rc != 0) {
-                    LOG(WARNING) << "Accepted new host key for " << host_entry << " ("
-                                 << fingerprint << ") but failed to persist to "
-                                 << server.known_hosts_file;
+                    YSFTP_LOG_WARN << "Accepted new host key for " << host_entry << " ("
+                                   << fingerprint << ") but failed to persist to "
+                                   << server.known_hosts_file;
                 } else {
                     (void)::chmod(server.known_hosts_file.c_str(), 0600);
-                    LOG(INFO) << "Accepted and saved new host key for " << host_entry << " ("
-                              << fingerprint << ")";
+                    YSFTP_LOG_INFO << "Accepted and saved new host key for " << host_entry << " ("
+                                   << fingerprint << ")";
                 }
             }
             return absl::OkStatus();
@@ -235,7 +235,7 @@ absl::Status TryPublicKeyFileAuth(SshSession& ssh, absl::string_view user,
             ssh.raw(), user.data(), static_cast<unsigned int>(user.size()), pub_path,
             priv_key.c_str(), passphrase);
         if (rc == 0) {
-            VLOG(1) << "Authenticated using public key: " << priv_key;
+            YSFTP_LOG_DEBUG << "Authenticated using public key: " << priv_key;
             return absl::OkStatus();
         }
         if (rc == LIBSSH2_ERROR_EAGAIN) {
@@ -329,7 +329,7 @@ absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Tim
         for (;;) {
             const int rc = libssh2_agent_userauth(agent, server.user.c_str(), identity);
             if (rc == 0) {
-                VLOG(1) << "Authenticated using ssh-agent identity";
+                YSFTP_LOG_DEBUG << "Authenticated using ssh-agent identity";
                 return absl::OkStatus();
             }
             if (rc == LIBSSH2_ERROR_EAGAIN) {
@@ -414,7 +414,7 @@ absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Tim
         break;
     }
 
-    VLOG(1) << "Server " << server.name << " offered auth methods: " << offered_methods;
+    YSFTP_LOG_DEBUG << "Server " << server.name << " offered auth methods: " << offered_methods;
 
     absl::Status last_error = absl::UnauthenticatedError(
         absl::StrCat("Authentication failed for ", server.user, "@", server.host));

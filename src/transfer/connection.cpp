@@ -18,7 +18,6 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/log/log.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
@@ -27,6 +26,7 @@
 #include "ysftp/util/checksum.h"
 #include "ysftp/util/glob.h"
 #include "ysftp/util/local_walk.h"
+#include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
 
 namespace ysftp {
@@ -57,14 +57,15 @@ void ApplyLocalModTime(const std::string& path, std::uint64_t mtime) {
     times[1].tv_sec = static_cast<std::time_t>(mtime);
     times[1].tv_nsec = 0;
     if (::utimensat(AT_FDCWD, path.c_str(), times, 0) != 0) {
-        VLOG(1) << "Failed to preserve mtime on " << path << ": " << std::strerror(errno);
+        YSFTP_LOG_DEBUG << "Failed to preserve mtime on " << path << ": " << std::strerror(errno);
     }
 }
 
 void ApplyLocalPermissions(const std::string& path, std::uint32_t permissions) {
     const mode_t mode = static_cast<mode_t>(permissions & 0777U);
     if (mode != 0 && ::chmod(path.c_str(), mode) != 0) {
-        VLOG(1) << "Failed to preserve permissions on " << path << ": " << std::strerror(errno);
+        YSFTP_LOG_DEBUG << "Failed to preserve permissions on " << path << ": "
+                        << std::strerror(errno);
     }
 }
 
@@ -376,7 +377,8 @@ TransferResult SftpConnection::PutFile(absl::string_view local_path, absl::strin
     if (options.preserve_mtime && src_meta.mtime > 0) {
         absl::Status mtime_st = remote_handle->SetModTime(src_meta.mtime);
         if (!mtime_st.ok()) {
-            VLOG(1) << "Could not preserve remote mtime on " << write_target << ": " << mtime_st;
+            YSFTP_LOG_DEBUG << "Could not preserve remote mtime on " << write_target << ": "
+                            << mtime_st;
         }
     }
 
@@ -603,7 +605,8 @@ TransferResult SftpConnection::GetFile(absl::string_view remote_path, absl::stri
 
     absl::Status remote_close_st = remote_handle->Close();
     if (!remote_close_st.ok()) {
-        VLOG(1) << "Remote read handle close failed after complete download: " << remote_close_st;
+        YSFTP_LOG_DEBUG << "Remote read handle close failed after complete download: "
+                        << remote_close_st;
     }
 
     if (use_atomic) {
@@ -883,7 +886,7 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
             FileAttributes attrs = entry.attrs;
             if (attrs.is_symlink) {
                 if (!options.follow_symlinks) {
-                    VLOG(1) << "Skipping remote symlink: " << child_remote;
+                    YSFTP_LOG_DEBUG << "Skipping remote symlink: " << child_remote;
                     continue;
                 }
                 auto target_st = sftp_->Stat(child_remote);
@@ -896,8 +899,8 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                         transport_aborted = true;
                         break;
                     }
-                    VLOG(1) << "Skipping broken/unreadable remote symlink " << child_remote << ": "
-                            << target_st.status();
+                    YSFTP_LOG_DEBUG << "Skipping broken/unreadable remote symlink " << child_remote
+                                    << ": " << target_st.status();
                     continue;
                 }
                 attrs = *target_st;
@@ -918,13 +921,14 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                             transport_aborted = true;
                             break;
                         }
-                        VLOG(1) << "Skipping unresolved remote directory " << child_remote << ": "
-                                << real.status();
+                        YSFTP_LOG_DEBUG << "Skipping unresolved remote directory " << child_remote
+                                        << ": " << real.status();
                         continue;
                     }
                     if (!visited_remote_dirs.insert(*real).second) {
-                        VLOG(1) << "Skipping cyclic remote directory symlink: " << child_remote
-                                << " -> " << *real;
+                        YSFTP_LOG_DEBUG
+                            << "Skipping cyclic remote directory symlink: " << child_remote
+                            << " -> " << *real;
                         continue;
                     }
                 }

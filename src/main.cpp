@@ -1,7 +1,6 @@
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
-#include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,8 +9,6 @@
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
 #include "absl/flags/usage.h"
-#include "absl/log/initialize.h"
-#include "absl/log/log.h"
 #include "absl/strings/str_format.h"
 #include "absl/time/time.h"
 #include "ysftp/config/config.h"
@@ -19,6 +16,7 @@
 #include "ysftp/transfer/connection.h"
 #include "ysftp/transfer/progress.h"
 #include "ysftp/util/local_walk.h"
+#include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
 #include "ysftp/util/signal_handler.h"
 #include "ysftp/version.h"
@@ -31,6 +29,8 @@ ABSL_FLAG(int, concurrency, ysftp::defaults::kConcurrency,
           "Maximum concurrent transfers (used in multi-worker mode).");
 ABSL_FLAG(bool, no_progress, false, "Disable live transfer progress display.");
 ABSL_FLAG(bool, sha256, false, "Compute and display streaming SHA-256 digest for full transfers.");
+ABSL_FLAG(std::string, log_level, "info", "Log verbosity level: debug, info, warn, or error.");
+ABSL_FLAG(std::string, log_file, "", "Optional path to append formatted log entries.");
 ABSL_FLAG(bool, show_version, false, "Print version and dependency banner.");
 
 namespace {
@@ -49,20 +49,20 @@ struct ServerSummary {
     absl::Duration elapsed = absl::ZeroDuration();
 };
 
-void PrintPerServerSummary(const std::vector<std::string>& server_order,
-                           const absl::flat_hash_map<std::string, ServerSummary>& per_server) {
+void LogPerServerSummary(const std::vector<std::string>& server_order,
+                         const absl::flat_hash_map<std::string, ServerSummary>& per_server) {
     if (per_server.size() <= 1) {
         return;
     }
-    std::cout << "Per-server summary:\n";
+    YSFTP_LOG_INFO << "Per-server summary:";
     for (const std::string& name : server_order) {
         const auto it = per_server.find(name);
         if (it == per_server.end()) {
             continue;
         }
         const ServerSummary& s = it->second;
-        std::cout << absl::StrFormat(
-            "  %-16s ok=%d  skip=%d  fail=%d  bytes=%s  time=%.2fs\n", name, s.succeeded, s.skipped,
+        YSFTP_LOG_INFO << absl::StrFormat(
+            "  %-16s ok=%d  skip=%d  fail=%d  bytes=%s  time=%.2fs", name, s.succeeded, s.skipped,
             s.failed, ysftp::FormatBytes(s.bytes_transferred), absl::ToDoubleSeconds(s.elapsed));
     }
 }
@@ -75,42 +75,68 @@ int main(int argc, char* argv[]) {
     const std::string banner = ysftp::BuildVersionBanner();
     absl::SetProgramUsageMessage(banner);
     const std::vector<char*> positional_args = absl::ParseCommandLine(argc, argv);
-    absl::InitializeLog();
 
-    if (positional_args.size() > 1) {
-        std::cerr << "Error: unexpected positional argument '" << positional_args[1]
-                  << "'. Use --config=<path> to specify the YAML config file.\n";
+    auto parsed_level = ysftp::ParseLogLevel(absl::GetFlag(FLAGS_log_level));
+    if (!parsed_level.ok()) {
+        auto fallback_logger = ysftp::ScopedLogger::Init({});
+        if (fallback_logger.ok()) {
+            YSFTP_LOG_ERROR << parsed_level.status().message();
+        }
         return kExitConfigError;
     }
 
-    if (absl::GetFlag(FLAGS_show_version)) {
-        std::cout << banner << '\n';
+    const bool show_version = absl::GetFlag(FLAGS_show_version);
+    const bool dry_run = absl::GetFlag(FLAGS_dry_run);
+
+    ysftp::LogOptions log_opts;
+    log_opts.level = *parsed_level;
+    // Explicit query/preview modes always require at least INFO output so results aren't hidden.
+    if ((show_version || dry_run) && log_opts.level > ysftp::LogLevel::kInfo) {
+        log_opts.level = ysftp::LogLevel::kInfo;
+    }
+    log_opts.log_file = absl::GetFlag(FLAGS_log_file);
+
+    auto logger = ysftp::ScopedLogger::Init(log_opts);
+    if (!logger.ok()) {
+        auto fallback_logger = ysftp::ScopedLogger::Init({});
+        if (fallback_logger.ok()) {
+            YSFTP_LOG_ERROR << logger.status().message();
+        }
+        return kExitConfigError;
+    }
+
+    if (positional_args.size() > 1) {
+        YSFTP_LOG_ERROR << "Unexpected positional argument '" << positional_args[1]
+                        << "'. Use --config=<path> to specify the YAML config file.";
+        return kExitConfigError;
+    }
+
+    if (show_version) {
+        YSFTP_LOG_INFO << banner;
         return kExitOk;
     }
 
     if (absl::GetFlag(FLAGS_concurrency) <= 0) {
-        std::cerr << "Error: --concurrency must be a positive integer.\n";
+        YSFTP_LOG_ERROR << "--concurrency must be a positive integer.";
         return kExitConfigError;
     }
 
     const std::string config_path = absl::GetFlag(FLAGS_config);
     if (config_path.empty()) {
-        std::cerr << "Error: --config=<path> is required.\n"
-                  << "Run with --show_version or --help for usage.\n";
+        YSFTP_LOG_ERROR << "--config=<path> is required. Run with --show_version or --help.";
         return kExitConfigError;
     }
 
     auto config = ysftp::LoadConfigFromFile(config_path);
     if (!config.ok()) {
-        std::cerr << "Config error: " << config.status().message() << '\n';
+        YSFTP_LOG_ERROR << "Config error: " << config.status().message();
         return kExitConfigError;
     }
 
     const std::string filter_task = absl::GetFlag(FLAGS_task);
     const std::string filter_server = absl::GetFlag(FLAGS_server);
-    const bool dry_run = absl::GetFlag(FLAGS_dry_run);
 
-    VLOG(1) << '\n' << ysftp::RedactedConfigSummary(*config);
+    YSFTP_LOG_DEBUG << '\n' << ysftp::RedactedConfigSummary(*config);
 
     struct PlannedRun {
         const ysftp::TaskConfig* task = nullptr;
@@ -136,17 +162,17 @@ int main(int argc, char* argv[]) {
     }
 
     if (plan.empty()) {
-        std::cerr << "Error: no tasks matched the specified filters.\n";
+        YSFTP_LOG_ERROR << "No tasks matched the specified filters.";
         return kExitConfigError;
     }
 
     if (dry_run) {
-        std::cout << "[dry-run] Planned " << plan.size() << " transfer task(s):\n";
+        YSFTP_LOG_INFO << "[dry-run] Planned " << plan.size() << " transfer task(s):";
         for (const PlannedRun& item : plan) {
-            std::cout << "  [" << item.server->name << "] " << item.task->name << ": "
-                      << ysftp::ToString(item.task->action) << " " << item.task->from << " -> "
-                      << (item.resolved_to.empty() ? "<default>" : item.resolved_to)
-                      << " (on_exists=" << ysftp::ToString(item.task->on_exists) << ")\n";
+            YSFTP_LOG_INFO << "  [" << item.server->name << "] " << item.task->name << ": "
+                           << ysftp::ToString(item.task->action) << " " << item.task->from << " -> "
+                           << (item.resolved_to.empty() ? "<default>" : item.resolved_to)
+                           << " (on_exists=" << ysftp::ToString(item.task->on_exists) << ")";
             if (item.task->action == ysftp::TransferAction::kUpload) {
                 const std::string expanded_src = ysftp::ExpandLocalTilde(item.task->from);
                 std::error_code ec;
@@ -158,13 +184,13 @@ int main(int argc, char* argv[]) {
                         ysftp::WalkLocalDirectory(expanded_src, walk_opts);
                     for (const ysftp::LocalWalkEntry& entry : walk.entries) {
                         if (entry.is_empty_dir) {
-                            std::cout << "      + " << entry.rel_posix << "/ (empty dir)\n";
+                            YSFTP_LOG_INFO << "      + " << entry.rel_posix << "/ (empty dir)";
                         } else {
-                            std::cout << "      + " << entry.rel_posix << '\n';
+                            YSFTP_LOG_INFO << "      + " << entry.rel_posix;
                         }
                     }
                     for (const ysftp::LocalWalkError& err : walk.errors) {
-                        std::cerr << "      ! " << err.status.message() << '\n';
+                        YSFTP_LOG_WARN << "      ! " << err.status.message();
                     }
                 }
             }
@@ -204,8 +230,8 @@ int main(int argc, char* argv[]) {
             ++failed;
             ++srv_summary.failed;
             saw_connect_auth_error = true;
-            std::cerr << absl::StrFormat("[FAIL] [%s] %s (connect): %s\n", item.server->name,
-                                         item.task->name, connect_status.message());
+            YSFTP_LOG_ERROR << absl::StrFormat("[FAIL] [%s] %s (connect): %s", item.server->name,
+                                               item.task->name, connect_status.message());
             continue;
         }
 
@@ -236,9 +262,9 @@ int main(int argc, char* argv[]) {
                 if (res.skipped) {
                     ++skipped;
                     ++srv_summary.skipped;
-                    std::cout << absl::StrFormat("[SKIP] [%s] %s: %s -> %s (%s)\n", res.server_name,
-                                                 ysftp::ToString(res.action), src_display,
-                                                 dst_display, res.skip_reason);
+                    YSFTP_LOG_INFO << absl::StrFormat("[SKIP] [%s] %s: %s -> %s (%s)",
+                                                      res.server_name, ysftp::ToString(res.action),
+                                                      src_display, dst_display, res.skip_reason);
                 } else {
                     ++succeeded;
                     ++srv_summary.succeeded;
@@ -252,8 +278,8 @@ int main(int argc, char* argv[]) {
                     if (!res.sha256.empty()) {
                         absl::StrAppendFormat(&extra, ", sha256=%s", res.sha256);
                     }
-                    std::cout << absl::StrFormat(
-                        "[OK] [%s] %s: %s -> %s (%s in %.2fs%s)\n", res.server_name,
+                    YSFTP_LOG_INFO << absl::StrFormat(
+                        "[OK] [%s] %s: %s -> %s (%s in %.2fs%s)", res.server_name,
                         ysftp::ToString(res.action), src_display, dst_display,
                         ysftp::FormatBytes(res.bytes_transferred), secs, extra);
                 }
@@ -261,24 +287,24 @@ int main(int argc, char* argv[]) {
                 ++failed;
                 ++srv_summary.failed;
                 saw_transfer_error = true;
-                std::cerr << absl::StrFormat("[FAIL] [%s] %s (%s): %s\n", res.server_name,
-                                             item.task->name, ysftp::ToString(res.action),
-                                             res.status.message());
+                YSFTP_LOG_ERROR << absl::StrFormat("[FAIL] [%s] %s (%s): %s", res.server_name,
+                                                   item.task->name, ysftp::ToString(res.action),
+                                                   res.status.message());
             }
         }
     }
 
-    PrintPerServerSummary(config->server_order, per_server);
+    LogPerServerSummary(config->server_order, per_server);
 
     if (signal_watcher.interrupted()) {
-        std::cerr << absl::StrFormat(
-            "Interrupted by signal. Summary: %d succeeded, %d skipped, %d failed\n", succeeded,
+        YSFTP_LOG_WARN << absl::StrFormat(
+            "Interrupted by signal. Summary: %d succeeded, %d skipped, %d failed", succeeded,
             skipped, failed);
         return kExitInterrupted;
     }
 
-    std::cout << absl::StrFormat("Summary: %d succeeded, %d skipped, %d failed\n", succeeded,
-                                 skipped, failed);
+    YSFTP_LOG_INFO << absl::StrFormat("Summary: %d succeeded, %d skipped, %d failed", succeeded,
+                                      skipped, failed);
     if (failed == 0) {
         return kExitOk;
     }
