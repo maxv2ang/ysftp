@@ -50,30 +50,24 @@ struct ServerSummary {
     absl::Duration elapsed = absl::ZeroDuration();
 };
 
-absl::StatusOr<ysftp::ScopedLogger> InitCliLogger(bool show_version, bool dry_run) {
+absl::StatusOr<ysftp::ScopedLogger> InitCliLogger(bool dry_run) {
     auto parsed_level = ysftp::ParseLogLevel(absl::GetFlag(FLAGS_log_level));
     if (!parsed_level.ok()) {
-        auto fallback = ysftp::ScopedLogger::Init({});
-        if (fallback.ok()) {
-            YSFTP_LOG_ERROR << parsed_level.status().message();
-        }
+        absl::FPrintF(stderr, "Error: %s\n", parsed_level.status().message());
         return parsed_level.status();
     }
 
     ysftp::LogOptions log_opts;
     log_opts.level = *parsed_level;
-    // Explicit query/preview modes always require at least INFO output so results aren't hidden.
-    if ((show_version || dry_run) && log_opts.level > ysftp::LogLevel::kInfo) {
+    // Explicit preview mode always requires at least INFO output so results aren't hidden.
+    if (dry_run && log_opts.level > ysftp::LogLevel::kInfo) {
         log_opts.level = ysftp::LogLevel::kInfo;
     }
     log_opts.log_file = absl::GetFlag(FLAGS_log_file);
 
     auto logger = ysftp::ScopedLogger::Init(log_opts);
     if (!logger.ok()) {
-        auto fallback = ysftp::ScopedLogger::Init({});
-        if (fallback.ok()) {
-            YSFTP_LOG_ERROR << logger.status().message();
-        }
+        absl::FPrintF(stderr, "Error: %s\n", logger.status().message());
     }
     return logger;
 }
@@ -209,32 +203,34 @@ int RunMain(int argc, char* argv[]) {
     absl::SetProgramUsageMessage(banner);
     const std::vector<char*> positional_args = absl::ParseCommandLine(argc, argv);
 
-    const bool show_version = absl::GetFlag(FLAGS_show_version);
-    const bool dry_run = absl::GetFlag(FLAGS_dry_run);
-    auto logger = InitCliLogger(show_version, dry_run);
-    if (!logger.ok()) {
-        return kExitConfigError;
-    }
-
     if (positional_args.size() > 1) {
-        YSFTP_LOG_ERROR << "Unexpected positional argument '" << positional_args[1]
-                        << "'. Use --config=<path> to specify the YAML config file.";
+        absl::FPrintF(stderr,
+                      "Error: Unexpected positional argument '%s'. Use --config=<path> to specify "
+                      "the YAML config file.\n",
+                      positional_args[1]);
         return kExitConfigError;
     }
-    if (show_version) {
-        YSFTP_LOG_INFO << banner;
+    if (absl::GetFlag(FLAGS_show_version)) {
+        absl::PrintF("%s\n", banner);
         return kExitOk;
     }
 
     const int concurrency = absl::GetFlag(FLAGS_concurrency);
     if (concurrency <= 0) {
-        YSFTP_LOG_ERROR << "--concurrency must be a positive integer.";
+        absl::FPrintF(stderr, "Error: --concurrency must be a positive integer.\n");
         return kExitConfigError;
     }
 
     const std::string config_path = absl::GetFlag(FLAGS_config);
     if (config_path.empty()) {
-        YSFTP_LOG_ERROR << "--config=<path> is required. Run with --show_version or --help.";
+        absl::FPrintF(stderr,
+                      "Error: --config=<path> is required. Run with --show_version or --help.\n");
+        return kExitConfigError;
+    }
+
+    const bool dry_run = absl::GetFlag(FLAGS_dry_run);
+    auto logger = InitCliLogger(dry_run);
+    if (!logger.ok()) {
         return kExitConfigError;
     }
 
