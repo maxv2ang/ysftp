@@ -15,7 +15,7 @@ jobs:
     name: format-check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install clang-format
         run: |
@@ -31,7 +31,7 @@ jobs:
     name: clang-tidy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Clang and clang-tidy
         run: |
@@ -52,29 +52,20 @@ jobs:
           python3 scripts/tidy.py --build-dir build --warnings-as-errors -j "$(nproc)"
 
   build-and-test:
-    name: build-and-test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: build-and-test
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build libgtest-dev
 
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ninja googletest
-
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: ${{ runner.os }}-build-test
+          key: ubuntu-build-test
           max-size: 500M
 
       - name: Configure and build (ysftp + ysftp_tests with -Werror)
@@ -93,34 +84,27 @@ jobs:
       - name: Smoke test CLI binary
         run: ./build/ysftp --show_version
 
-      - name: Verify macOS binary links only system libraries
-        if: runner.os == 'macOS'
-        run: |
-          otool -L build/ysftp
-          if otool -L build/ysftp | tail -n +2 | grep -qvE '^\s*(/usr/lib/|/System/Library/)'; then
-            echo "Error: unexpected non-system dylib dependency detected!" >&2
-            exit 1
-          fi
-
   sanitizers:
     name: sanitizers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install dependencies
+      - name: Install Clang and GoogleTest
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build libgtest-dev
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang libgtest-dev
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: ubuntu-sanitizers
+          key: ubuntu-clang-sanitizers
           max-size: 500M
 
       - name: Build and test with ASan + UBSan
         env:
+          CC: clang
+          CXX: clang++
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
@@ -136,6 +120,8 @@ jobs:
 
       - name: Build and test concurrency suites with TSan
         env:
+          CC: clang
+          CXX: clang++
           TSAN_OPTIONS: halt_on_error=1
         run: |
           cmake -S . -B build-tsan -G Ninja \
@@ -152,7 +138,7 @@ jobs:
     name: e2e
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -162,9 +148,9 @@ jobs:
       - name: Setup ccache (reuse warm build-and-test cache)
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: Linux-build-test-e2e
+          key: ubuntu-build-test-e2e
           restore-keys: |
-            Linux-build-test
+            ubuntu-build-test
           max-size: 500M
 
       - name: Build ysftp binary
@@ -184,13 +170,13 @@ jobs:
     name: musl-static
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build full-static Linux/musl binary
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile.musl

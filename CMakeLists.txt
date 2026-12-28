@@ -26,12 +26,12 @@ endif()
 
 # Sanitizers change Abseil's ABI (e.g. SwissTable generation pointers under ASan and
 # Mutex annotations under TSan), so sanitizer flags must apply consistently across both
-# third_party/ and ysftp targets. Warning flags remain scoped strictly to ysftp targets.
+# third_party/ and ysftp C/C++ targets (never ASM files). Warning flags stay ysftp-only.
 if(YSFTP_SANITIZER STREQUAL "ASAN_UBSAN")
-  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address,undefined;-fno-omit-frame-pointer>)
   add_link_options(-fsanitize=address,undefined)
 elseif(YSFTP_SANITIZER STREQUAL "TSAN")
-  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=thread;-fno-omit-frame-pointer>)
   add_link_options(-fsanitize=thread)
 elseif(NOT YSFTP_SANITIZER STREQUAL "OFF")
   message(FATAL_ERROR "Unsupported YSFTP_SANITIZER='${YSFTP_SANITIZER}'. Expected OFF, ASAN_UBSAN, or TSAN.")

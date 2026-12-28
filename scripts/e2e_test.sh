@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end integration test for ysftp against an ephemeral Docker OpenSSH server.
+# End-to-end integration test for ysftp against a self-contained ephemeral Alpine OpenSSH server.
 # Covers: Ed25519 key auth, password auth, large-file sliding window transfer,
 # recursive directory upload/download with glob filters & empty dir preservation,
 # resume/skip/overwrite policies, multi-server {server} broadcast, and SHA-256 verification.
@@ -10,6 +10,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 YSFTP_BIN="${YSFTP_BIN:-${ROOT_DIR}/build/ysftp}"
 SSH_PORT="${YSFTP_E2E_PORT:-22222}"
 CONTAINER_NAME="ysftp-e2e-sshd-$$"
+IMAGE_NAME="ysftp-e2e-sshd-img-$$"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ysftp_e2e.XXXXXX")"
 
 sha256_file() {
@@ -22,6 +23,7 @@ sha256_file() {
 
 cleanup() {
     docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    docker rmi -f "${IMAGE_NAME}" >/dev/null 2>&1 || true
     rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -43,7 +45,6 @@ fi
 
 echo "==> Preparing ephemeral Ed25519 key and test fixtures in ${TMP_DIR}"
 ssh-keygen -t ed25519 -N "" -f "${TMP_DIR}/id_ed25519" -q
-PUB_KEY="$(cat "${TMP_DIR}/id_ed25519.pub")"
 
 mkdir -p "${TMP_DIR}/src_dir/nested" "${TMP_DIR}/src_dir/empty_sub" "${TMP_DIR}/src_dir/.git"
 dd if=/dev/urandom of="${TMP_DIR}/large.bin" bs=1048576 count=4 status=none
@@ -52,18 +53,38 @@ echo "nested json" > "${TMP_DIR}/src_dir/nested/prod.json"
 echo "ignored log" > "${TMP_DIR}/src_dir/debug.log"
 echo "ignored git" > "${TMP_DIR}/src_dir/.git/HEAD"
 
-echo "==> Starting ephemeral OpenSSH container (${CONTAINER_NAME}) on 127.0.0.1:${SSH_PORT}"
+mkdir -p "${TMP_DIR}/sshd_ctx"
+cp "${TMP_DIR}/id_ed25519.pub" "${TMP_DIR}/sshd_ctx/authorized_keys"
+cat > "${TMP_DIR}/sshd_ctx/Dockerfile" <<'EOF'
+FROM alpine:3.21
+RUN apk add --no-cache openssh-server && \
+    ssh-keygen -A && \
+    adduser -D -s /bin/sh ysftpuser && \
+    echo "ysftpuser:ysftp_test_pass" | chpasswd && \
+    mkdir -p /home/ysftpuser/.ssh /config/e2e && \
+    chown -R ysftpuser:ysftpuser /home/ysftpuser/.ssh /config && \
+    chmod 700 /home/ysftpuser/.ssh && \
+    printf '%s\n' \
+      'Port 2222' \
+      'PermitRootLogin no' \
+      'PubkeyAuthentication yes' \
+      'PasswordAuthentication yes' \
+      'KbdInteractiveAuthentication yes' \
+      'AllowUsers ysftpuser' \
+      'Subsystem sftp internal-sftp' \
+      > /etc/ssh/sshd_config
+COPY --chown=ysftpuser:ysftpuser authorized_keys /home/ysftpuser/.ssh/authorized_keys
+RUN chmod 600 /home/ysftpuser/.ssh/authorized_keys
+EXPOSE 2222
+CMD ["/usr/sbin/sshd", "-D", "-e"]
+EOF
+
+echo "==> Building and starting ephemeral Alpine OpenSSH container (${CONTAINER_NAME}) on 127.0.0.1:${SSH_PORT}"
+docker build -q -t "${IMAGE_NAME}" "${TMP_DIR}/sshd_ctx" >/dev/null
 docker run -d --rm \
     --name "${CONTAINER_NAME}" \
     -p "127.0.0.1:${SSH_PORT}:2222" \
-    -e PUID=1000 \
-    -e PGID=1000 \
-    -e TZ=UTC \
-    -e PUBLIC_KEY="${PUB_KEY}" \
-    -e PASSWORD_ACCESS=true \
-    -e USER_NAME=ysftpuser \
-    -e USER_PASSWORD=ysftp_test_pass \
-    lscr.io/linuxserver/openssh-server:latest >/dev/null
+    "${IMAGE_NAME}" >/dev/null
 
 echo "==> Waiting for OpenSSH server to accept connections..."
 READY=0
@@ -80,7 +101,6 @@ if [[ "${READY}" -ne 1 ]]; then
     docker logs "${CONTAINER_NAME}" >&2 || true
     exit 1
 fi
-sleep 1
 
 cat > "${TMP_DIR}/e2e.yaml" <<EOF
 servers:
