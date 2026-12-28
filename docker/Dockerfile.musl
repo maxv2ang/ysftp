@@ -15,8 +15,7 @@ RUN apk add --no-cache \
     g++ \
     linux-headers \
     musl-dev \
-    ninja \
-    libstdc++-static
+    ninja
 
 WORKDIR /src
 

@@ -24,6 +24,19 @@ if(NOT YSFTP_STATIC_LINK)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+# Sanitizers change Abseil's ABI (e.g. SwissTable generation pointers under ASan and
+# Mutex annotations under TSan), so sanitizer flags must apply consistently across both
+# third_party/ and ysftp targets. Warning flags remain scoped strictly to ysftp targets.
+if(YSFTP_SANITIZER STREQUAL "ASAN_UBSAN")
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+elseif(YSFTP_SANITIZER STREQUAL "TSAN")
+  add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
+elseif(NOT YSFTP_SANITIZER STREQUAL "OFF")
+  message(FATAL_ERROR "Unsupported YSFTP_SANITIZER='${YSFTP_SANITIZER}'. Expected OFF, ASAN_UBSAN, or TSAN.")
+endif()
+
 # Build all third-party dependencies statically from third_party/.
 include(cmake/ThirdParty.cmake)
 
@@ -54,14 +67,6 @@ function(ysftp_apply_target_options target_name)
     target_compile_options(${target_name} PRIVATE
       $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-D_FORTIFY_SOURCE=2>
     )
-  elseif(YSFTP_SANITIZER STREQUAL "ASAN_UBSAN")
-    target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
-  elseif(YSFTP_SANITIZER STREQUAL "TSAN")
-    target_compile_options(${target_name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-    target_link_options(${target_name} PRIVATE -fsanitize=thread)
-  else()
-    message(FATAL_ERROR "Unsupported YSFTP_SANITIZER='${YSFTP_SANITIZER}'. Expected OFF, ASAN_UBSAN, or TSAN.")
   endif()
 endfunction()
 
