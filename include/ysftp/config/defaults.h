@@ -40,7 +40,10 @@ inline constexpr absl::string_view kKnownHostsPath = "~/.ssh/known_hosts";
 
 inline constexpr int kConcurrency = 4;
 inline constexpr int kMaxConnectionsPerServer = 4;
-inline constexpr std::size_t kBufferSizeBytes = std::size_t{512} * 1024;
+// Per-connection transfer buffer. Uploads keep at least half of it in flight (libssh2 only
+// pipelines the bytes passed to each sftp_write call), so 4 MiB keeps >= 2 MiB outstanding and
+// saturates OpenSSH's default 2 MiB channel window on high-latency links.
+inline constexpr std::size_t kBufferSizeBytes = std::size_t{4} * 1024 * 1024;
 
 inline constexpr ConflictPolicy kConflictPolicy = ConflictPolicy::kOverwrite;
 inline constexpr bool kAtomicWrite = true;

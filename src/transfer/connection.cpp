@@ -32,6 +32,23 @@ namespace ysftp {
 
 namespace {
 
+constexpr std::size_t kMinIoBufferBytes = std::size_t{64} * 1024;
+constexpr std::size_t kMaxDownloadReadBytes = std::size_t{512} * 1024;
+constexpr std::size_t kMinDownloadReadBytes = std::size_t{32} * 1024;
+
+// Lazily grows a connection's reusable I/O buffer up to max_bytes without shrinking,
+// avoiding 4 MiB upfront allocations on connections that only transfer small files.
+void EnsureIoBufferCapacity(std::vector<char>* buf, std::uint64_t expected_bytes,
+                            std::size_t max_bytes) {
+    const std::size_t desired =
+        expected_bytes >= max_bytes
+            ? max_bytes
+            : std::max(kMinIoBufferBytes, static_cast<std::size_t>(expected_bytes));
+    if (buf->size() < desired) {
+        buf->resize(desired);
+    }
+}
+
 void ApplyLocalModTime(const std::string& path, std::uint64_t mtime) {
     struct timespec times[2];
     times[0].tv_sec = static_cast<std::time_t>(mtime);
@@ -221,6 +238,7 @@ protected:
         src_meta->mtime = static_cast<std::uint64_t>(local_st.st_mtime);
         const long perms = static_cast<long>(local_st.st_mode & 0777);
         local_mode_ = perms != 0 ? perms : static_cast<long>(defaults::kDefaultRemoteFileMode);
+        src_size_ = src_meta->size;
         src_mtime_ = src_meta->mtime;
 
         absl::Status conn_st = conn_->EnsureConnected();
@@ -229,10 +247,26 @@ protected:
         }
         SftpClient* sftp = sftp_slot_->get();
 
+        const bool remote_is_concrete_path =
+            !remote_path_.empty() && remote_path_.back() != '/' && remote_path_ != "~";
+
+        // Fast path: destination is a known file path and overwrite ignores destination metadata,
+        // so no remote Stat round-trip is needed at all.
+        if (options_.remote_is_exact_file && options_.on_exists == ConflictPolicy::kOverwrite &&
+            remote_is_concrete_path) {
+            auto exact = ResolveUploadRemotePath(result->local_path, remote_path_, *remote_home_,
+                                                 DestinationKind::kAuto);
+            if (!exact.ok()) {
+                return exact.status();
+            }
+            result->remote_path = std::move(*exact);
+            return absl::OkStatus();
+        }
+
         DestinationKind dst_kind = DestinationKind::kAuto;
         bool probed_same_path = false;
         std::string probed_remote;
-        if (!remote_path_.empty() && remote_path_.back() != '/' && remote_path_ != "~") {
+        if (remote_is_concrete_path) {
             auto probe = ResolveUploadRemotePath(result->local_path, remote_path_, *remote_home_,
                                                  DestinationKind::kAuto);
             if (!probe.ok()) {
@@ -242,6 +276,10 @@ protected:
             auto st = sftp->Stat(probed_remote);
             if (st.ok()) {
                 if (st->is_dir) {
+                    if (options_.remote_is_exact_file) {
+                        return absl::FailedPreconditionError(
+                            absl::StrCat("Remote destination is a directory: ", probed_remote));
+                    }
                     dst_kind = DestinationKind::kDirectory;
                 } else {
                     dst_meta->exists = true;
@@ -323,6 +361,9 @@ protected:
             }
             remote_handle_.Seek(start_offset);
         }
+        const std::uint64_t remaining =
+            (is_resume && src_size_ > start_offset) ? (src_size_ - start_offset) : src_size_;
+        EnsureIoBufferCapacity(io_buffer_, remaining, defaults::kBufferSizeBytes);
         return absl::OkStatus();
     }
 
@@ -332,8 +373,7 @@ protected:
 
     absl::Status StreamData(TransferStreamObserver& observer,
                             std::uint64_t* bytes_transferred) override {
-        const std::size_t refill_threshold =
-            std::min(std::size_t{64} * 1024, io_buffer_->size() / 2);
+        const std::size_t refill_threshold = io_buffer_->size() / 2;
         std::size_t offset = 0;
         std::size_t buffered = 0;
         bool eof = false;
@@ -448,6 +488,7 @@ private:
     const TransferOptions& options_;
 
     long local_mode_ = static_cast<long>(defaults::kDefaultRemoteFileMode);
+    std::uint64_t src_size_ = 0;
     std::uint64_t src_mtime_ = 0;
     std::FILE* local_fp_ = nullptr;
     std::string write_target_;
@@ -573,6 +614,7 @@ protected:
         }
         part_created_ = use_atomic;
 
+        start_offset_ = is_resume ? start_offset : 0;
         if (is_resume) {
             if (::fseeko(local_fp_, static_cast<off_t>(start_offset), SEEK_SET) != 0) {
                 return absl::InternalError(
@@ -580,6 +622,9 @@ protected:
             }
             remote_handle_.Seek(start_offset);
         }
+        const std::uint64_t remaining =
+            (remote_attrs_.size > start_offset_) ? (remote_attrs_.size - start_offset_) : 0;
+        EnsureIoBufferCapacity(io_buffer_, remaining, kMaxDownloadReadBytes);
         return absl::OkStatus();
     }
 
@@ -594,7 +639,20 @@ protected:
                 return absl::CancelledError("Download cancelled");
             }
 
-            auto nread = remote_handle_.Read(absl::MakeSpan(*io_buffer_));
+            // Cap each libssh2_sftp_read span by expected remaining bytes (within [32 KiB, 512
+            // KiB]) so libssh2's 4x read-ahead pipelines up to 2 MiB for large files without
+            // blasting hundreds of wasted SSH_FXP_READ packets when downloading small files.
+            const std::uint64_t current_offset = start_offset_ + *bytes_transferred;
+            const std::uint64_t expected_remaining =
+                (remote_attrs_.size > current_offset) ? (remote_attrs_.size - current_offset) : 0;
+            const std::size_t desired = expected_remaining > 0
+                                            ? static_cast<std::size_t>(std::min<std::uint64_t>(
+                                                  expected_remaining, kMaxDownloadReadBytes))
+                                            : kMinDownloadReadBytes;
+            const std::size_t read_len =
+                std::min(io_buffer_->size(), std::max(desired, kMinDownloadReadBytes));
+
+            auto nread = remote_handle_.Read(absl::MakeSpan(io_buffer_->data(), read_len));
             if (!nread.ok()) {
                 return nread.status();
             }
@@ -681,6 +739,7 @@ private:
     const FileAttributes* prefetched_attrs_ = nullptr;
 
     FileAttributes remote_attrs_;
+    std::uint64_t start_offset_ = 0;
     std::FILE* local_fp_ = nullptr;
     std::string write_target_;
     bool part_created_ = false;
@@ -731,23 +790,16 @@ void SftpConnection::Close() {
     remote_home_.clear();
 }
 
-std::vector<char>& SftpConnection::AcquireIoBuffer() {
-    if (io_buffer_.size() < defaults::kBufferSizeBytes) {
-        io_buffer_.resize(defaults::kBufferSizeBytes);
-    }
-    return io_buffer_;
-}
-
 TransferResult SftpConnection::PutFile(absl::string_view local_path, absl::string_view remote_path,
                                        const TransferOptions& options) {
-    UploadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_, &AcquireIoBuffer(),
+    UploadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_, &io_buffer_,
                                 local_path, remote_path, options);
     return transfer.Execute(server_.name, TransferAction::kUpload, options);
 }
 
 TransferResult SftpConnection::GetFile(absl::string_view remote_path, absl::string_view local_path,
                                        const TransferOptions& options) {
-    DownloadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_, &AcquireIoBuffer(),
+    DownloadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_, &io_buffer_,
                                   remote_path, local_path, options);
     return transfer.Execute(server_.name, TransferAction::kDownload, options);
 }
@@ -847,6 +899,9 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
 
     const LocalWalkResult walk = WalkLocalDirectory(expanded_local, walk_opts);
 
+    TransferOptions file_opts = options;
+    file_opts.remote_is_exact_file = true;
+
     std::vector<TransferResult> results;
     results.reserve(walk.errors.size() + walk.entries.size());
     for (const LocalWalkError& err : walk.errors) {
@@ -887,7 +942,7 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
         }
 
         const std::string dst_file = JoinRemotePath(remote_root, entry.rel_posix);
-        TransferResult file_res = PutFile(entry.full_path.string(), dst_file, options);
+        TransferResult file_res = PutFile(entry.full_path.string(), dst_file, file_opts);
         const bool broken = IsTransportBroken(file_res.status);
         results.push_back(std::move(file_res));
         if (broken) {
@@ -1017,8 +1072,8 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
             } else if (resolved.kind == RemoteEntryKind::kRegularFile) {
                 const std::filesystem::path dst_file = local_root / resolved.rel_posix;
                 DownloadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_,
-                                              &AcquireIoBuffer(), resolved.child_remote,
-                                              dst_file.string(), options, &resolved.attrs);
+                                              &io_buffer_, resolved.child_remote, dst_file.string(),
+                                              options, &resolved.attrs);
                 TransferResult file_res =
                     transfer.Execute(server_.name, TransferAction::kDownload, options);
                 const bool broken = IsTransportBroken(file_res.status);

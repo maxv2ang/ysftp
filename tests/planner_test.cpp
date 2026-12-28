@@ -100,12 +100,28 @@ TEST(PlannerTest, ExpandsLocalDirectoryIntoParallelUploadAndEmptyDirCommands) {
         if (const auto* up = std::get_if<ysftp::UploadPathCommand>(&job.command)) {
             ++upload_cmds;
             EXPECT_TRUE(up->options.compute_sha256);
+            // Directory-expanded uploads target exact file paths (enables stat-free overwrite).
+            EXPECT_TRUE(up->options.remote_is_exact_file);
         } else if (std::holds_alternative<ysftp::EnsureRemoteDirCommand>(job.command)) {
             ++empty_dir_cmds;
         }
     }
     EXPECT_EQ(upload_cmds, 2);
     EXPECT_EQ(empty_dir_cmds, 2);
+}
+
+TEST(PlannerTest, SingleFileUploadKeepsDestinationProbe) {
+    const ysftp::AppConfig cfg = MakeSampleConfig("/tmp/ysftp_planner_missing_single_file.txt");
+    const auto plan = ysftp::TransferPlanner::BuildPlan(cfg, {"deploy_dir", "web1"});
+    ASSERT_EQ(plan.size(), 1U);
+
+    const ysftp::JobBuildResult built = ysftp::TransferPlanner::ExpandToJobs(plan, {});
+    ASSERT_EQ(built.jobs.size(), 1U);
+    const auto* up = std::get_if<ysftp::UploadPathCommand>(&built.jobs[0].command);
+    ASSERT_NE(up, nullptr);
+    // A user-specified single-file target may be an existing remote directory, so it must
+    // still be probed rather than treated as an exact file path.
+    EXPECT_FALSE(up->options.remote_is_exact_file);
 }
 
 TEST(PlannerTest, InfersSafeLocalDirFallbackNames) {

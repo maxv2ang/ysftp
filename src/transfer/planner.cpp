@@ -151,6 +151,10 @@ JobBuildResult TransferPlanner::ExpandToJobs(const std::vector<PlannedTask>& pla
                         ScheduledJob{item.task->name, item.server,
                                      EnsureRemoteDirCommand{expanded_src, remote_root}});
                 } else {
+                    // Every expanded entry maps to an exact remote file path, which lets the
+                    // upload skip its destination probe Stat under on_exists=overwrite.
+                    TransferOptions file_opts = base_opts;
+                    file_opts.remote_is_exact_file = true;
                     for (const LocalWalkEntry& entry : walk.entries) {
                         const std::string dst_remote = JoinRemotePath(remote_root, entry.rel_posix);
                         if (entry.is_empty_dir) {
@@ -161,7 +165,7 @@ JobBuildResult TransferPlanner::ExpandToJobs(const std::vector<PlannedTask>& pla
                             out.jobs.push_back(
                                 ScheduledJob{item.task->name, item.server,
                                              UploadPathCommand{entry.full_path.string(), dst_remote,
-                                                               base_opts}});
+                                                               file_opts}});
                         }
                     }
                 }
