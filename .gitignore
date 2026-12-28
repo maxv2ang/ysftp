@@ -2,6 +2,7 @@
 build/
 build-*/
 cmake-build-*/
+dist/
 out/
 
 # Reference codebases & local design docs (not part of ysftp repository)

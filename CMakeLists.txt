@@ -29,6 +29,7 @@ add_library(ysftp_core STATIC
   src/transfer/conflict.cpp
   src/transfer/connection.cpp
   src/transfer/progress.cpp
+  src/transfer/scheduler.cpp
   src/util/checksum.cpp
   src/util/glob.cpp
   src/util/local_walk.cpp
@@ -119,6 +120,7 @@ if(YSFTP_BUILD_TESTS)
     tests/logger_test.cpp
     tests/path_util_test.cpp
     tests/progress_test.cpp
+    tests/scheduler_test.cpp
     tests/smoke_test.cpp
   )
   target_link_libraries(ysftp_tests

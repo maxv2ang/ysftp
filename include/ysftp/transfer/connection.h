@@ -70,6 +70,9 @@ public:
     TransferResult GetFile(absl::string_view remote_path, absl::string_view local_path,
                            const TransferOptions& options = {});
 
+    // Ensures a remote directory exists (resolving relative/'~' paths against remote home).
+    TransferResult EnsureRemoteDir(absl::string_view local_path, absl::string_view remote_path);
+
     // Automatically uploads either a single file or a directory recursively (applying filters).
     std::vector<TransferResult> PutPath(absl::string_view local_path, absl::string_view remote_path,
                                         const TransferOptions& options = {});

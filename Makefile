@@ -17,7 +17,7 @@ else
     CMAKE_GEN :=
 endif
 
-.PHONY: all build test-build test format format-check static clean help
+.PHONY: all build test-build test e2e format format-check static docker-musl clean help
 
 all: build
 
@@ -26,10 +26,12 @@ help: ## Show available targets
 	@echo "  make build        - Build only the ysftp binary ($(BUILD_DIR)/ysftp)"
 	@echo "  make test-build   - Build only the unit test binary ($(BUILD_DIR)/ysftp_tests)"
 	@echo "  make test         - Build and run all unit tests via ctest"
+	@echo "  make e2e          - Run Docker OpenSSH end-to-end integration tests"
 	@echo "  make format       - Format C/C++ files in include/, src/, and tests/"
 	@echo "  make format-check - Verify code formatting without modifying files"
 	@echo "  make static       - Build full static Linux/musl binary ($(STATIC_BUILD_DIR)/ysftp)"
-	@echo "  make clean        - Remove build directories"
+	@echo "  make docker-musl  - Build static Linux/musl binary via Docker (exports ./dist/ysftp)"
+	@echo "  make clean        - Remove build and dist directories"
 
 build: ## Build only the ysftp CLI binary (does not require GoogleTest)
 	@if [ ! -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
@@ -50,6 +52,9 @@ test-build: ## Build only the unit test executable (requires GoogleTest)
 test: test-build ## Build and run all unit tests
 	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
 
+e2e: build ## Run real OpenSSH end-to-end integration tests via Docker
+	bash scripts/e2e_test.sh
+
 format: ## Format C/C++ sources under include/, src/, and tests/
 	$(PYTHON) scripts/format.py
 
@@ -63,5 +68,8 @@ static: ## Full static build for Linux/musl
 		-DYSFTP_BUILD_TESTS=OFF
 	cmake --build "$(STATIC_BUILD_DIR)" --target ysftp -j"$(JOBS)"
 
+docker-musl: ## Build full static Linux/musl binary via Alpine Docker into ./dist/ysftp
+	docker build -f docker/Dockerfile.musl --output type=local,dest=./dist .
+
 clean: ## Clean build artifacts
-	rm -rf "$(BUILD_DIR)" "$(STATIC_BUILD_DIR)"
+	rm -rf "$(BUILD_DIR)" "$(STATIC_BUILD_DIR)" dist

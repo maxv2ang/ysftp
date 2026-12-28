@@ -645,6 +645,35 @@ std::string SftpConnection::ResolveRemoteDirectoryRoot(absl::string_view remote_
     return NormalizeRemotePath(remote_path);
 }
 
+TransferResult SftpConnection::EnsureRemoteDir(absl::string_view local_path,
+                                               absl::string_view remote_path) {
+    const absl::Time start = absl::Now();
+    absl::Status conn_status = EnsureConnected();
+    if (!conn_status.ok()) {
+        return MakeErrorResult(server_.name, TransferAction::kUpload, std::string(local_path),
+                               std::string(remote_path), std::move(conn_status), start);
+    }
+
+    const std::string remote_dir = ResolveRemoteDirectoryRoot(remote_path, ".");
+    absl::Status mk_st = sftp_->EnsureDir(remote_dir);
+    if (!mk_st.ok()) {
+        if (IsTransportBroken(mk_st)) {
+            Close();
+        }
+        return MakeErrorResult(server_.name, TransferAction::kUpload, std::string(local_path),
+                               remote_dir, std::move(mk_st), start);
+    }
+
+    TransferResult res;
+    res.server_name = server_.name;
+    res.action = TransferAction::kUpload;
+    res.local_path = std::string(local_path);
+    res.remote_path = remote_dir;
+    res.elapsed = absl::Now() - start;
+    res.status = absl::OkStatus();
+    return res;
+}
+
 std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path,
                                                     absl::string_view remote_path,
                                                     const TransferOptions& options) {

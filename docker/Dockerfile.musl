@@ -1,0 +1,39 @@
+# Multi-stage full-static Linux/musl build for ysftp.
+#
+# Usage (exports single static binary to ./dist/ysftp):
+#   docker build -f docker/Dockerfile.musl --output type=local,dest=./dist .
+#
+# For cross-architecture builds (e.g. linux/amd64 on Apple Silicon):
+#   docker buildx build --platform linux/amd64 -f docker/Dockerfile.musl \
+#     --output type=local,dest=./dist .
+
+FROM alpine:3.21 AS builder
+
+RUN apk add --no-cache \
+    cmake \
+    file \
+    g++ \
+    linux-headers \
+    musl-dev \
+    ninja \
+    libstdc++-static
+
+WORKDIR /src
+
+COPY CMakeLists.txt ./
+COPY cmake/ ./cmake/
+COPY include/ ./include/
+COPY src/ ./src/
+COPY third_party/ ./third_party/
+
+RUN cmake -S . -B build-musl -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DYSFTP_STATIC_LINK=ON \
+        -DYSFTP_BUILD_TESTS=OFF && \
+    cmake --build build-musl --target ysftp -j"$(nproc)" && \
+    strip build-musl/ysftp && \
+    file build-musl/ysftp | grep -qi "statically linked" && \
+    ./build-musl/ysftp --show_version
+
+FROM scratch AS export
+COPY --from=builder /src/build-musl/ysftp /ysftp

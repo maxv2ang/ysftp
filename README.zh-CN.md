@@ -2,15 +2,16 @@
 
 [English](README.md) | 简体中文
 
-基于 **C++17** 的命令行 SFTP 文件上传/下载工具，采用极简多服务器 YAML 配置，将全部运行期依赖静态链接进单一可执行文件，面向 **macOS** 与 **Linux（支持 `musl` 全静态分发）**。
+基于 **C++17** 的命令行 SFTP 文件/目录上传与下载工具，采用极简多服务器 YAML 配置，将全部运行期依赖静态链接进单一可执行文件，面向 **macOS** 与 **Linux（支持 `musl` 全静态跨发行版分发）**。
 
 ## 核心特性
 
-- **小白友好的极简多 Server YAML**：连接超时、512 KiB 滑动缓冲、`TCP_NODELAY`、SSH Keepalive、自动建目录与基础 POSIX 权限保留等工程参数全部内置为默认值，配置里只需写 `servers` 和 `tasks`。
-- **一对多广播与路径占位符**：支持单机（`server: web1`）、多机列表（`servers: [web1, web2]`）与全量广播（`servers: all`）；下载路径支持 `{server}`、`{host}`、`{basename}` 占位符，多机拉取同名文件互不覆盖。
-- **灵活认证与主机密钥校验**：支持 Ed25519 / RSA / ECDSA 私钥（可选口令）、`ssh-agent`、明文 `password`、环境变量 `password_env` 与 `keyboard-interactive` 自动回退，内置 OpenSSH `known_hosts` 校验（`accept_new` / `strict` / `skip`）。
-- **现代加密与高吞吐**：非阻塞 POSIX Socket + `libssh2` + `LibreSSL`（完整开启 `ssh-ed25519`、`aes256-gcm@openssh.com`）+ `zlib` 压缩。
-- **单文件静态构建**：macOS 仅依赖系统自带库，Linux 可通过 `musl` 编出零外部依赖的纯静态单文件（`make static`）。
+- **小白友好的极简多 Server YAML**：连接超时、512 KiB 滑动缓冲、`TCP_NODELAY`、SSH Keepalive、自动建目录与 POSIX 权限/`mtime` 保留等工程参数全部内置为默认值，配置里只需写 `servers` 和 `tasks`。
+- **自动识别单文件与目录递归同步**：自动判断源路径是文件还是目录，支持 glob `include`/`exclude` 过滤（`*`、`?`、`**`）、目录子树剪枝、空目录同步、远端 `mkdir -p` 缓存与软链环检测。
+- **高吞吐与高可靠传输引擎**：非阻塞 POSIX Socket + 512 KiB 滑动窗口 I/O（`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`），支持 `.ysftp.part` 原子写、冲突策略（`overwrite` / `skip` / `resume` / `newer`）、流式 SHA-256 校验、TTY 实时进度条与 `Ctrl+C` 优雅退出。
+- **多线程并发调度与指数退避重试**：受全局 `--concurrency` 和单服 `max_connections` 双重限流，Worker 复用 SSH/SFTP 会话；网络抖动/超时自动按 1s → 2s → 4s 指数退避重连重试，认证/权限/不存在等错误快速失败不空转。
+- **多机广播与统一日志系统**：支持单机（`server: web1`）、列表（`servers: [web1, web2]`）与全量（`servers: all`）广播，支持 `{server}`、`{host}`、`{basename}` 占位符，以及 `--log_level` / `--log_file` 统一结构化日志。
+- **单文件静态构建**：macOS 仅依赖系统自带库，Linux 可通过 Alpine `musl` Docker 一键编出零动态库依赖的纯静态 ELF 单文件（`make docker-musl`）。
 
 ## 快速上手
 
@@ -22,6 +23,7 @@ servers:
     host: 192.168.1.101
     user: deploy
     key: ~/.ssh/id_ed25519          # 也支持明文 password 或 password_env: WEB1_PASS
+    max_connections: 4              # 可选，默认 4
 
   web2:
     host: 192.168.1.102
@@ -33,8 +35,12 @@ tasks:
   - name: upload-release
     servers: [web1, web2]           # 单台可写 server: web1，全部机器可写 servers: all
     action: upload                  # upload | download
-    from: ./dist/app.tar.gz
-    to: /opt/releases/              # 以 / 结尾自动沿用源文件名
+    from: ./dist/                   # 自动支持单文件或整个目录递归上传
+    to: /opt/releases/
+    on_exists: overwrite            # overwrite | skip | resume | newer
+    exclude:
+      - "*.log"
+      - ".git/**"
 
   - name: fetch-log
     servers: all
@@ -46,14 +52,15 @@ tasks:
 运行 `ysftp`：
 
 ```bash
-# 预演传输计划（不建连、不读写文件）
+# 预演传输计划（包含目录匹配文件清单，不建连、不读写文件）
 ./build/ysftp --config=configs/example.yaml --dry_run
 
-# 执行全部任务
-./build/ysftp --config=configs/example.yaml
+# 4 并发执行全部任务并输出流式 SHA-256 校验值
+./build/ysftp --config=configs/example.yaml --concurrency=4 --sha256
 
-# 按任务名或服务器筛选执行
-./build/ysftp --config=configs/example.yaml --task=upload-release --server=web1
+# 按任务名/服务器筛选，开启 debug 日志并落盘
+./build/ysftp --config=configs/example.yaml --task=upload-release --server=web1 \
+  --log_level=debug --log_file=./ysftp.log
 
 # 查看版本与内置依赖信息
 ./build/ysftp --show_version
@@ -67,6 +74,7 @@ tasks:
 | `1` | 命令行参数错误或 YAML 配置校验失败 |
 | `2` | 网络连接、主机密钥校验或身份认证失败 |
 | `3` | 部分或全部文件传输失败 |
+| `130` | 收到 `SIGINT` / `SIGTERM`（`Ctrl+C`）优雅中止 |
 
 ## 第三方依赖版本
 
@@ -88,17 +96,25 @@ tasks:
 make build          # 仅编译发布二进制 build/ysftp（不依赖 GoogleTest）
 make test-build     # 仅编译单元测试 build/ysftp_tests
 make test           # 一条命令编译并运行全部单元测试
+make e2e            # 使用 Docker OpenSSH 运行真实端到端集成测试
 make format         # 使用 .clang-format（4 空格缩进）格式化 include/、src/ 和 tests/
 make format-check   # 仅检查代码格式（适合 CI）
-make static         # Linux musl 全静态单文件构建（输出 build-musl/ysftp）
-make clean          # 清理构建产物
+make static         # 本机 Linux/musl 静态构建（输出 build-musl/ysftp）
+make docker-musl    # 通过 Alpine Docker 构建全静态 Linux/musl 单文件（输出 ./dist/ysftp）
+make clean          # 清理构建与 dist 产物
 ```
 
-也可以直接调用 CMake：
+### 跨发行版 Linux 全静态单文件构建（`musl`）
+
+通过 [docker/Dockerfile.musl](docker/Dockerfile.musl) 可一键编译出零外部动态库依赖（`statically linked`）的 Linux 单文件二进制，可直接复制到 CentOS 7 / Ubuntu / Debian / Alpine 等任意发行版运行：
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target ysftp
+# 当前宿主机架构（导出至 ./dist/ysftp）
+make docker-musl
+
+# 或在 Apple Silicon macOS 上交叉构建 linux/amd64
+docker buildx build --platform linux/amd64 -f docker/Dockerfile.musl \
+  --output type=local,dest=./dist .
 ```
 
 ## 安装 GoogleTest（仅运行单元测试时需要）

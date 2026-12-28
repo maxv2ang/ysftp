@@ -1,0 +1,15 @@
+.git
+.gitignore
+build
+build-*
+dist
+docs
+references
+tests
+scripts
+configs
+README*.md
+Makefile
+LICENSE
+.clang-format
+.DS_Store

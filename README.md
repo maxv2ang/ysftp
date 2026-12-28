@@ -2,15 +2,16 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A **C++17** command-line SFTP client for uploading and downloading files across one or more servers using a concise YAML configuration. All runtime dependencies are vendored and statically linked for single-binary distribution on **macOS** and **Linux (`musl`)**.
+A **C++17** command-line SFTP client for uploading and downloading files and directories across one or more servers using a concise YAML configuration. All runtime dependencies are vendored and statically linked for single-binary distribution on **macOS** and **Linux (`musl`)**.
 
 ## Features
 
-- **Beginner-friendly multi-server YAML**: Sensible engineering defaults (timeouts, 512 KiB sliding I/O buffer, `TCP_NODELAY`, SSH keepalive, automatic parent directory creation, POSIX permission preservation) are built in—just specify `servers` and `tasks`.
-- **Multi-host broadcast & path templates**: Target a single server (`server: web1`), a list (`servers: [web1, web2]`), or every server (`servers: all`), and avoid filename collisions on download with `{server}`, `{host}`, and `{basename}` placeholders.
-- **Flexible authentication & host-key verification**: Supports Ed25519 / RSA / ECDSA private keys (with optional passphrase), `ssh-agent`, plaintext `password`, `password_env`, and `keyboard-interactive` fallback, plus OpenSSH `known_hosts` verification (`accept_new`, `strict`, or `skip`).
-- **Modern crypto & high throughput**: Non-blocking POSIX sockets + `libssh2` backed by `LibreSSL` (`ssh-ed25519`, `aes256-gcm@openssh.com`) and `zlib`.
-- **Single-binary static builds**: Semi-static on macOS (system libs only) and fully static ELF on Linux via `musl` (`make static`).
+- **Beginner-friendly multi-server YAML**: Sensible engineering defaults (timeouts, 512 KiB sliding I/O buffer, `TCP_NODELAY`, SSH keepalive, automatic parent directory creation, POSIX permission & mtime preservation) are built in—just specify `servers` and `tasks`.
+- **Automatic file & recursive directory sync**: Detects single files vs. directories automatically, supports glob `include`/`exclude` filtering (`*`, `?`, `**`), directory subtree pruning, empty directory sync, remote `mkdir -p` caching, and symlink-cycle protection.
+- **High-throughput reliable transfer engine**: Non-blocking POSIX sockets + 512 KiB sliding window I/O (`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`), atomic `.ysftp.part` writes, conflict policies (`overwrite`, `skip`, `resume`, `newer`), optional streaming SHA-256 verification, live TTY progress bar, and instant `Ctrl+C` cancellation.
+- **Concurrent worker pool & retry backoff**: Multi-threaded scheduler respecting both global `--concurrency` and per-server `max_connections`, reusing SSH/SFTP sessions per worker, with exponential backoff retry (1s → 2s → 4s) on transient network failures.
+- **Multi-host broadcast & unified logging**: Target a single server (`server: web1`), a list (`servers: [web1, web2]`), or every server (`servers: all`), expand `{server}`, `{host}`, `{basename}` placeholders, and control structured logs via `--log_level` and `--log_file`.
+- **Single-binary static builds**: Semi-static on macOS (system libs only) and fully static ELF on Linux via Alpine `musl` (`make docker-musl`).
 
 ## Quick Start
 
@@ -22,6 +23,7 @@ servers:
     host: 192.168.1.101
     user: deploy
     key: ~/.ssh/id_ed25519          # Or password: "..." / password_env: WEB1_PASS
+    max_connections: 4              # Optional, defaults to 4
 
   web2:
     host: 192.168.1.102
@@ -33,8 +35,12 @@ tasks:
   - name: upload-release
     servers: [web1, web2]           # Single server: 'server: web1', or 'servers: all'
     action: upload                  # upload | download
-    from: ./dist/app.tar.gz
-    to: /opt/releases/              # Trailing '/' keeps the source filename
+    from: ./dist/                   # Automatically syncs files or directories recursively
+    to: /opt/releases/
+    on_exists: overwrite            # overwrite | skip | resume | newer
+    exclude:
+      - "*.log"
+      - ".git/**"
 
   - name: fetch-log
     servers: all
@@ -46,14 +52,15 @@ tasks:
 Run `ysftp`:
 
 ```bash
-# Preview transfers without connecting or writing files
+# Preview transfers (including matched directory entries) without connecting
 ./build/ysftp --config=configs/example.yaml --dry_run
 
-# Execute all tasks
-./build/ysftp --config=configs/example.yaml
+# Execute all tasks with 4 concurrent workers and streaming SHA-256 verification
+./build/ysftp --config=configs/example.yaml --concurrency=4 --sha256
 
-# Filter by task name or server
-./build/ysftp --config=configs/example.yaml --task=upload-release --server=web1
+# Filter by task/server and write verbose logs to a file
+./build/ysftp --config=configs/example.yaml --task=upload-release --server=web1 \
+  --log_level=debug --log_file=./ysftp.log
 
 # Show version and linked library banner
 ./build/ysftp --show_version
@@ -67,6 +74,7 @@ Run `ysftp`:
 | `1` | Invalid CLI arguments or YAML configuration error |
 | `2` | Connection, host-key verification, or authentication failure |
 | `3` | One or more file transfers failed |
+| `130` | Interrupted cleanly by `SIGINT` / `SIGTERM` (`Ctrl+C`) |
 
 ## Vendored Dependencies
 
@@ -88,17 +96,25 @@ Use the top-level `Makefile` (compatible with both macOS and Linux):
 make build          # Build only build/ysftp (does not require GoogleTest)
 make test-build     # Build only unit tests (build/ysftp_tests)
 make test           # Build and run all unit tests via ctest
+make e2e            # Run real OpenSSH end-to-end integration tests via Docker
 make format         # Format include/, src/, and tests/ using .clang-format (4-space indent)
 make format-check   # Check code formatting without modifying files
-make static         # Full static Linux/musl build (outputs build-musl/ysftp)
-make clean          # Remove build directories
+make static         # Native Linux/musl static build (outputs build-musl/ysftp)
+make docker-musl    # Build full static Linux/musl binary via Alpine Docker (outputs ./dist/ysftp)
+make clean          # Remove build and dist directories
 ```
 
-Or invoke CMake directly:
+### Cross-Distro Static Linux Binary (`musl`)
+
+Build a zero-dependency static ELF binary that runs on any Linux distribution (CentOS 7+, Ubuntu, Debian, Alpine, etc.):
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target ysftp
+# Native architecture (exports ./dist/ysftp)
+make docker-musl
+
+# Or cross-build linux/amd64 on Apple Silicon
+docker buildx build --platform linux/amd64 -f docker/Dockerfile.musl \
+  --output type=local,dest=./dist .
 ```
 
 ## Installing GoogleTest (Optional, Unit Tests Only)
