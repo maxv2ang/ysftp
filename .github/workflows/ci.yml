@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format-check:
+    name: format-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Verify C/C++ formatting and shell script syntax
+        run: |
+          python3 scripts/format.py --check
+          bash -n scripts/e2e_test.sh
+
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and clang-tidy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang clang-tidy
+
+      - name: Configure compile_commands.json (no third_party compile needed)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DYSFTP_BUILD_TESTS=OFF
+
+      - name: Run clang-tidy on src/
+        run: |
+          python3 scripts/tidy.py --build-dir build --warnings-as-errors -j "$(nproc)"
+
+  build-and-test:
+    name: build-and-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libgtest-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja googletest
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ runner.os }}-build-test
+          max-size: 500M
+
+      - name: Configure and build (ysftp + ysftp_tests with -Werror)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DYSFTP_BUILD_TESTS=ON \
+            -DYSFTP_WARNINGS_AS_ERRORS=ON
+          cmake --build build --target ysftp ysftp_tests
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test CLI binary
+        run: ./build/ysftp --show_version
+
+      - name: Verify macOS binary links only system libraries
+        if: runner.os == 'macOS'
+        run: |
+          otool -L build/ysftp
+          if otool -L build/ysftp | tail -n +2 | grep -qvE '^\s*(/usr/lib/|/System/Library/)'; then
+            echo "Error: unexpected non-system dylib dependency detected!" >&2
+            exit 1
+          fi
+
+  sanitizers:
+    name: sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libgtest-dev
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ubuntu-sanitizers
+          restore-keys: |
+            Linux-build-test
+          max-size: 500M
+
+      - name: Build and test with ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DYSFTP_BUILD_TESTS=ON \
+            -DYSFTP_WARNINGS_AS_ERRORS=ON \
+            -DYSFTP_SANITIZER=ASAN_UBSAN
+          cmake --build build-asan --target ysftp_tests
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Build and test concurrency suites with TSan
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DYSFTP_BUILD_TESTS=ON \
+            -DYSFTP_WARNINGS_AS_ERRORS=ON \
+            -DYSFTP_SANITIZER=TSAN
+          cmake --build build-tsan --target ysftp_tests
+          ctest --test-dir build-tsan -R 'SchedulerTest|LoggerTest|ProgressTest' --output-on-failure
+
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build openssh-client
+
+      - name: Setup ccache (reuse warm build-and-test cache)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: Linux-build-test-e2e
+          restore-keys: |
+            Linux-build-test
+          max-size: 500M
+
+      - name: Build ysftp binary
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DYSFTP_BUILD_TESTS=OFF \
+            -DYSFTP_WARNINGS_AS_ERRORS=ON
+          cmake --build build --target ysftp
+
+      - name: Run Docker OpenSSH end-to-end tests
+        run: bash scripts/e2e_test.sh
+
+  musl-static:
+    name: musl-static
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build full-static Linux/musl binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.musl
+          outputs: type=local,dest=./dist
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify static linkage and cross-distro execution
+        run: |
+          chmod +x ./dist/ysftp
+          file ./dist/ysftp
+          file ./dist/ysftp | grep -qi "statically linked"
+          docker run --rm -v "${PWD}/dist/ysftp:/usr/local/bin/ysftp:ro" ubuntu:22.04 ysftp --show_version
+          docker run --rm -v "${PWD}/dist/ysftp:/usr/local/bin/ysftp:ro" debian:12-slim ysftp --show_version

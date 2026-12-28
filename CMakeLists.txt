@@ -13,9 +13,30 @@ endif()
 
 option(YSFTP_BUILD_TESTS "Build unit tests (requires system GoogleTest)" OFF)
 option(YSFTP_STATIC_LINK "Enable full static linking (for Linux musl builds)" OFF)
+option(YSFTP_WARNINGS_AS_ERRORS "Treat compiler warnings as errors for ysftp targets" OFF)
+set(YSFTP_SANITIZER "OFF" CACHE STRING "Sanitizer mode: OFF, ASAN_UBSAN, or TSAN")
+set_property(CACHE YSFTP_SANITIZER PROPERTY STRINGS "OFF" "ASAN_UBSAN" "TSAN")
 
 # Build all third-party dependencies statically from third_party/.
 include(cmake/ThirdParty.cmake)
+
+function(ysftp_apply_target_options target_name)
+  target_compile_options(${target_name} PRIVATE
+    -Wall -Wextra -Wpedantic
+  )
+  if(YSFTP_WARNINGS_AS_ERRORS)
+    target_compile_options(${target_name} PRIVATE -Werror)
+  endif()
+  if(YSFTP_SANITIZER STREQUAL "ASAN_UBSAN")
+    target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+  elseif(YSFTP_SANITIZER STREQUAL "TSAN")
+    target_compile_options(${target_name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(${target_name} PRIVATE -fsanitize=thread)
+  elseif(NOT YSFTP_SANITIZER STREQUAL "OFF")
+    message(FATAL_ERROR "Unsupported YSFTP_SANITIZER='${YSFTP_SANITIZER}'. Expected OFF, ASAN_UBSAN, or TSAN.")
+  endif()
+endfunction()
 
 # ------------------------------------------------------------------------------
 # Core library (shared by ysftp CLI and unit tests)
@@ -46,9 +67,7 @@ target_include_directories(ysftp_core
 
 target_compile_features(ysftp_core PUBLIC cxx_std_17)
 
-target_compile_options(ysftp_core PRIVATE
-  -Wall -Wextra -Wpedantic
-)
+ysftp_apply_target_options(ysftp_core)
 
 target_link_libraries(ysftp_core
   PUBLIC
@@ -84,9 +103,7 @@ add_executable(ysftp
   src/main.cpp
 )
 
-target_compile_options(ysftp PRIVATE
-  -Wall -Wextra -Wpedantic
-)
+ysftp_apply_target_options(ysftp)
 
 target_link_libraries(ysftp PRIVATE ysftp_core)
 
@@ -128,6 +145,7 @@ if(YSFTP_BUILD_TESTS)
       ysftp_core
       GTest::gtest_main
   )
+  ysftp_apply_target_options(ysftp_tests)
 
   include(GoogleTest)
   gtest_discover_tests(ysftp_tests)

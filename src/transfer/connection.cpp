@@ -255,7 +255,7 @@ TransferResult SftpConnection::PutFile(absl::string_view local_path, absl::strin
         return finish(absl::PermissionDeniedError(absl::StrCat(
             "Cannot open local file ", result.local_path, ": ", std::strerror(errno))));
     }
-    auto close_local = absl::MakeCleanup([fp] { std::fclose(fp); });
+    absl::Cleanup close_local = [fp] { std::fclose(fp); };
 
     const bool is_resume = decision.action == ConflictAction::kResume;
     const bool use_atomic = options.atomic_write && !is_resume;
@@ -272,11 +272,11 @@ TransferResult SftpConnection::PutFile(absl::string_view local_path, absl::strin
         options.preserve_mode ? local_mode : static_cast<long>(defaults::kDefaultRemoteFileMode);
     // Declare cleanup_part before remote_handle so the handle closes before unlinking on failure.
     bool part_needs_cleanup = false;
-    auto cleanup_part = absl::MakeCleanup([this, &part_needs_cleanup, &write_target] {
+    absl::Cleanup cleanup_part = [this, &part_needs_cleanup, &write_target] {
         if (part_needs_cleanup && sftp_ != nullptr) {
             sftp_->Unlink(write_target).IgnoreError();
         }
-    });
+    };
 
     auto remote_handle = sftp_->OpenFile(write_target, open_flags, mode);
     if (!remote_handle.ok()) {
@@ -308,11 +308,11 @@ TransferResult SftpConnection::PutFile(absl::string_view local_path, absl::strin
             absl::StrCat("[", server_.name, "] up ", RemoteBasename(result.remote_path)),
             src_meta.size, result.resumed_from);
     }
-    auto end_progress = absl::MakeCleanup([progress] {
+    absl::Cleanup end_progress = [progress] {
         if (progress != nullptr) {
             progress->EndItem();
         }
-    });
+    };
 
     std::vector<char>& buf = AcquireIoBuffer();
     std::size_t buffered = 0;
@@ -509,12 +509,12 @@ TransferResult SftpConnection::GetFile(absl::string_view remote_path, absl::stri
 
     // Declare part cleanup before fp so the local file is closed before removing .part on error.
     bool part_needs_cleanup = false;
-    auto cleanup_part = absl::MakeCleanup([&part_needs_cleanup, &write_target] {
+    absl::Cleanup cleanup_part = [&part_needs_cleanup, &write_target] {
         if (part_needs_cleanup) {
             std::error_code rm_ec;
             std::filesystem::remove(write_target, rm_ec);
         }
-    });
+    };
 
     std::FILE* fp = std::fopen(write_target.c_str(), is_resume ? "r+b" : "wb");
     if (fp == nullptr) {
@@ -522,7 +522,7 @@ TransferResult SftpConnection::GetFile(absl::string_view remote_path, absl::stri
             "Cannot open local file ", write_target, " for writing: ", std::strerror(errno))));
     }
     part_needs_cleanup = use_atomic;
-    auto close_local = absl::MakeCleanup([fp] { std::fclose(fp); });
+    absl::Cleanup close_local = [fp] { std::fclose(fp); };
 
     if (is_resume) {
         result.resumed_from = decision.start_offset;
@@ -548,11 +548,11 @@ TransferResult SftpConnection::GetFile(absl::string_view remote_path, absl::stri
             absl::StrCat("[", server_.name, "] dn ", RemoteBasename(result.remote_path)),
             src_meta.size, result.resumed_from);
     }
-    auto end_progress = absl::MakeCleanup([progress] {
+    absl::Cleanup end_progress = [progress] {
         if (progress != nullptr) {
             progress->EndItem();
         }
-    });
+    };
 
     std::vector<char>& buf = AcquireIoBuffer();
     for (;;) {
@@ -736,6 +736,7 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
     const LocalWalkResult walk = WalkLocalDirectory(expanded_local, walk_opts);
 
     std::vector<TransferResult> results;
+    results.reserve(walk.errors.size() + walk.entries.size());
     for (const LocalWalkError& err : walk.errors) {
         results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload, err.path.string(),
                                           remote_root, err.status, start));
@@ -888,7 +889,7 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                 return results;
             }
 
-            if (entry.name.empty() || entry.name.find('/') != std::string::npos) {
+            if (entry.name.empty() || absl::StrContains(entry.name, '/')) {
                 results.push_back(
                     MakeErrorResult(server_.name, TransferAction::kDownload, local_root.string(),
                                     current.remote_dir,

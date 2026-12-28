@@ -1,5 +1,8 @@
 .git
+.github
 .gitignore
+.clang-tidy
+.clang-format
 build
 build-*
 dist
@@ -11,5 +14,4 @@ configs
 README*.md
 Makefile
 LICENSE
-.clang-format
 .DS_Store

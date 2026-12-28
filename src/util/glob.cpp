@@ -5,6 +5,7 @@
 #include <string>
 
 #include "absl/container/inlined_vector.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "ysftp/util/path_util.h"
@@ -82,7 +83,7 @@ bool PatternMatchesPath(absl::string_view pattern, absl::string_view relative_pa
         return false;
     }
     // Basename-only patterns (no '/') match directly against the basename (zero allocation).
-    if (pattern.find('/') == absl::string_view::npos) {
+    if (!absl::StrContains(pattern, '/')) {
         return MatchSegment(pattern, RemoteBasename(relative_path));
     }
     return GlobMatch(pattern, relative_path);

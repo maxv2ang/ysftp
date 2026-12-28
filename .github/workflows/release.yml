@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-musl:
+    name: linux-musl (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+          - arch: aarch64
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build static musl binary
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.musl
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=./dist
+          cache-from: type=gha,scope=musl-${{ matrix.arch }}
+          cache-to: type=gha,scope=musl-${{ matrix.arch }},mode=max
+
+      - name: Package release asset
+        run: |
+          mv ./dist/ysftp "./dist/ysftp-linux-${{ matrix.arch }}-musl"
+          chmod +x "./dist/ysftp-linux-${{ matrix.arch }}-musl"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ysftp-linux-${{ matrix.arch }}-musl
+          path: dist/ysftp-linux-${{ matrix.arch }}-musl
+
+  build-macos:
+    name: macos-arm64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Build release binary
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DYSFTP_BUILD_TESTS=OFF \
+            -DYSFTP_WARNINGS_AS_ERRORS=ON
+          cmake --build build --target ysftp
+          strip build/ysftp
+          mkdir -p dist
+          cp build/ysftp dist/ysftp-macos-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ysftp-macos-arm64
+          path: dist/ysftp-macos-arm64
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux-musl, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum ysftp-* > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

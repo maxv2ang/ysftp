@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -129,9 +131,7 @@ void LogPerServerSummary(const std::vector<std::string>& server_order,
     }
 }
 
-}  // namespace
-
-int main(int argc, char* argv[]) {
+int RunMain(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 
     const std::string banner = ysftp::BuildVersionBanner();
@@ -439,4 +439,18 @@ int main(int argc, char* argv[]) {
         return kExitConnectAuthError;
     }
     return kExitTransferError;
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    try {
+        return RunMain(argc, argv);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Fatal error: %s\n", ex.what());
+        return kExitTransferError;
+    } catch (...) {
+        std::fprintf(stderr, "Fatal error: unhandled unknown exception\n");
+        return kExitTransferError;
+    }
 }

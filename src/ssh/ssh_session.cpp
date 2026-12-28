@@ -5,10 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <utility>
 
-#include "absl/base/call_once.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
@@ -23,11 +23,11 @@ namespace ysftp {
 
 namespace {
 
-absl::once_flag g_libssh2_init_once;
+std::once_flag g_libssh2_init_once;
 int g_libssh2_init_rc = 0;
 
 absl::Status EnsureLibssh2Initialized() {
-    absl::call_once(g_libssh2_init_once, [] { g_libssh2_init_rc = libssh2_init(0); });
+    std::call_once(g_libssh2_init_once, [] { g_libssh2_init_rc = libssh2_init(0); });
     if (g_libssh2_init_rc != 0) {
         return absl::InternalError(
             absl::StrCat("libssh2_init() failed with code ", g_libssh2_init_rc));
@@ -104,7 +104,7 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
     if (nh == nullptr) {
         return absl::InternalError("libssh2_knownhost_init() failed");
     }
-    auto free_nh = absl::MakeCleanup([nh] { libssh2_knownhost_free(nh); });
+    absl::Cleanup free_nh = [nh] { libssh2_knownhost_free(nh); };
 
     std::error_code ec;
     const bool kh_exists =
@@ -289,7 +289,7 @@ absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Tim
     if (agent == nullptr) {
         return absl::UnavailableError("Failed to initialize SSH agent handle");
     }
-    auto free_agent = absl::MakeCleanup([agent] { libssh2_agent_free(agent); });
+    absl::Cleanup free_agent = [agent] { libssh2_agent_free(agent); };
 
     for (;;) {
         const int rc = libssh2_agent_connect(agent);
@@ -305,7 +305,7 @@ absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Tim
         }
         return absl::UnavailableError("Could not connect to ssh-agent");
     }
-    auto disconnect_agent = absl::MakeCleanup([agent] { libssh2_agent_disconnect(agent); });
+    absl::Cleanup disconnect_agent = [agent] { libssh2_agent_disconnect(agent); };
 
     for (;;) {
         const int rc = libssh2_agent_list_identities(agent);
@@ -345,12 +345,12 @@ absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Tim
     return absl::UnauthenticatedError("No ssh-agent identity accepted by server");
 }
 
-absl::Status TryPasswordAuth(SshSession& ssh, const ServerConfig& server, absl::Time deadline) {
-    const std::string& password = *server.password;
+absl::Status TryPasswordAuth(SshSession& ssh, absl::string_view user, const std::string& password,
+                             absl::Time deadline) {
     for (;;) {
         const int rc = libssh2_userauth_password_ex(
-            ssh.raw(), server.user.data(), static_cast<unsigned int>(server.user.size()),
-            password.data(), static_cast<unsigned int>(password.size()), nullptr);
+            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()), password.data(),
+            static_cast<unsigned int>(password.size()), nullptr);
         if (rc == 0) {
             return absl::OkStatus();
         }
@@ -365,17 +365,17 @@ absl::Status TryPasswordAuth(SshSession& ssh, const ServerConfig& server, absl::
     }
 }
 
-absl::Status TryKeyboardInteractiveAuth(SshSession& ssh, const ServerConfig& server,
-                                        absl::Time deadline) {
+absl::Status TryKeyboardInteractiveAuth(SshSession& ssh, absl::string_view user,
+                                        const std::string& password, absl::Time deadline) {
     KeyboardInteractiveContext ctx;
-    ctx.password = &(*server.password);
+    ctx.password = &password;
     void** abstract = libssh2_session_abstract(ssh.raw());
     *abstract = &ctx;
-    auto reset_abstract = absl::MakeCleanup([abstract] { *abstract = nullptr; });
+    absl::Cleanup reset_abstract = [abstract] { *abstract = nullptr; };
 
     for (;;) {
         const int rc = libssh2_userauth_keyboard_interactive_ex(
-            ssh.raw(), server.user.data(), static_cast<unsigned int>(server.user.size()),
+            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()),
             &KeyboardInteractiveCallback);
         if (rc == 0) {
             return absl::OkStatus();
@@ -427,7 +427,7 @@ absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Tim
         if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
             return st;
         }
-        last_error = st;
+        last_error = std::move(st);
     }
 
     if (!server.private_key.has_value() && !server.password.has_value() &&
@@ -441,23 +441,24 @@ absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Tim
             absl::IsDeadlineExceeded(default_key_st)) {
             return default_key_st;
         }
-        last_error = default_key_st;
+        last_error = std::move(default_key_st);
     }
 
     if (server.password.has_value()) {
         if (MethodOffered(offered_methods, "password")) {
-            absl::Status st = TryPasswordAuth(ssh, server, deadline);
+            absl::Status st = TryPasswordAuth(ssh, server.user, *server.password, deadline);
             if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
                 return st;
             }
-            last_error = st;
+            last_error = std::move(st);
         }
         if (MethodOffered(offered_methods, "keyboard-interactive")) {
-            absl::Status st = TryKeyboardInteractiveAuth(ssh, server, deadline);
+            absl::Status st =
+                TryKeyboardInteractiveAuth(ssh, server.user, *server.password, deadline);
             if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
                 return st;
             }
-            last_error = st;
+            last_error = std::move(st);
         }
     }
 

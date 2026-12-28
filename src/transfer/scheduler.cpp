@@ -279,13 +279,13 @@ std::vector<JobOutcome> RunScheduledJobs(const std::vector<ScheduledJob>& jobs,
             }
 
             // Guarantee active_workers is decremented on every exit path.
-            auto release_slot = absl::MakeCleanup([&state, &picked_server] {
+            absl::Cleanup release_slot = [&state, &picked_server] {
                 absl::MutexLock lock(state.mu);
                 auto it = state.queues.find(picked_server);
                 if (it != state.queues.end() && it->second.active_workers > 0) {
                     --it->second.active_workers;
                 }
-            });
+            };
 
             const ScheduledJob& job = jobs[job_idx];
             JobOutcome outcome;
@@ -401,13 +401,13 @@ std::vector<JobOutcome> RunScheduledJobs(const std::vector<ScheduledJob>& jobs,
     } else {
         std::vector<std::thread> workers;
         workers.reserve(static_cast<std::size_t>(worker_count));
-        auto join_workers = absl::MakeCleanup([&workers] {
+        absl::Cleanup join_workers = [&workers] {
             for (std::thread& t : workers) {
                 if (t.joinable()) {
                     t.join();
                 }
             }
-        });
+        };
         for (int i = 0; i < worker_count; ++i) {
             workers.emplace_back(worker_fn);
         }

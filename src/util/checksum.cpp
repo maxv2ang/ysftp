@@ -90,14 +90,14 @@ absl::StatusOr<std::string> ComputeFileSha256(absl::string_view path) {
         return absl::NotFoundError(
             absl::StrCat("Cannot open file for SHA-256 ", path_str, ": ", std::strerror(errno)));
     }
-    auto close_fp = absl::MakeCleanup([fp] { std::fclose(fp); });
+    absl::Cleanup close_fp = [fp] { std::fclose(fp); };
 
     auto hasher = Sha256Hasher::Create();
     if (!hasher.ok()) {
         return hasher.status();
     }
 
-    std::vector<char> buf(64 * 1024);
+    std::vector<char> buf(std::size_t{64} * 1024);
     for (;;) {
         const std::size_t n = std::fread(buf.data(), 1, buf.size(), fp);
         if (n > 0) {
@@ -106,10 +106,10 @@ absl::StatusOr<std::string> ComputeFileSha256(absl::string_view path) {
                 return st;
             }
         }
-        if (n < buf.size()) {
-            if (std::ferror(fp) != 0) {
-                return absl::InternalError(absl::StrCat("Error reading file ", path_str));
-            }
+        if (std::ferror(fp) != 0) {
+            return absl::InternalError(absl::StrCat("Error reading file ", path_str));
+        }
+        if (std::feof(fp) != 0) {
             break;
         }
     }

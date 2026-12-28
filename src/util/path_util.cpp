@@ -17,7 +17,7 @@ namespace {
 
 bool IsSafeFilename(absl::string_view name) {
     return !name.empty() && name != "/" && name != "." && name != ".." &&
-           name.find('/') == absl::string_view::npos;
+           !absl::StrContains(name, '/');
 }
 
 }  // namespace

@@ -160,7 +160,7 @@ absl::StatusOr<TcpSocket> TcpSocket::Connect(absl::string_view host, int port,
         return absl::UnavailableError(absl::StrCat("DNS resolution failed for ", host, ":", port,
                                                    ": ", gai_strerror(gai_rc)));
     }
-    auto free_res = absl::MakeCleanup([res] { ::freeaddrinfo(res); });
+    absl::Cleanup free_res = [res] { ::freeaddrinfo(res); };
 
     const absl::Time deadline = absl::Now() + options.connect_timeout;
     absl::Status last_error =

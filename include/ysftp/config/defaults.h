@@ -40,7 +40,7 @@ inline constexpr absl::string_view kKnownHostsPath = "~/.ssh/known_hosts";
 
 inline constexpr int kConcurrency = 4;
 inline constexpr int kMaxConnectionsPerServer = 4;
-inline constexpr std::size_t kBufferSizeBytes = 512 * 1024;
+inline constexpr std::size_t kBufferSizeBytes = std::size_t{512} * 1024;
 
 inline constexpr ConflictPolicy kConflictPolicy = ConflictPolicy::kOverwrite;
 inline constexpr bool kAtomicWrite = true;
