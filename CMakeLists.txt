@@ -14,27 +14,68 @@ endif()
 option(YSFTP_BUILD_TESTS "Build unit tests (requires system GoogleTest)" OFF)
 option(YSFTP_STATIC_LINK "Enable full static linking (for Linux musl builds)" OFF)
 option(YSFTP_WARNINGS_AS_ERRORS "Treat compiler warnings as errors for ysftp targets" OFF)
+option(YSFTP_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) for Release builds" OFF)
 set(YSFTP_SANITIZER "OFF" CACHE STRING "Sanitizer mode: OFF, ASAN_UBSAN, or TSAN")
 set_property(CACHE YSFTP_SANITIZER PROPERTY STRINGS "OFF" "ASAN_UBSAN" "TSAN")
+
+# Enable PIC/PIE for normal builds (Linux ASLR + shared-safe static libs);
+# skip forced PIC for pure -static musl builds to preserve maximum old-kernel compatibility.
+if(NOT YSFTP_STATIC_LINK)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 # Build all third-party dependencies statically from third_party/.
 include(cmake/ThirdParty.cmake)
 
 function(ysftp_apply_target_options target_name)
   target_compile_options(${target_name} PRIVATE
-    -Wall -Wextra -Wpedantic
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Wshadow
+    -Wnon-virtual-dtor
+    -Woverloaded-virtual
+    -Wformat=2
+    -Wimplicit-fallthrough
+    -Wnull-dereference
+    -Wundef
+    -Wdouble-promotion
+    -fstack-protector-strong
+    -ffunction-sections
+    -fdata-sections
   )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(${target_name} PRIVATE -Wthread-safety)
+  endif()
   if(YSFTP_WARNINGS_AS_ERRORS)
     target_compile_options(${target_name} PRIVATE -Werror)
   endif()
-  if(YSFTP_SANITIZER STREQUAL "ASAN_UBSAN")
+  if(YSFTP_SANITIZER STREQUAL "OFF")
+    target_compile_options(${target_name} PRIVATE
+      $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-D_FORTIFY_SOURCE=2>
+    )
+  elseif(YSFTP_SANITIZER STREQUAL "ASAN_UBSAN")
     target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
   elseif(YSFTP_SANITIZER STREQUAL "TSAN")
     target_compile_options(${target_name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
     target_link_options(${target_name} PRIVATE -fsanitize=thread)
-  elseif(NOT YSFTP_SANITIZER STREQUAL "OFF")
+  else()
     message(FATAL_ERROR "Unsupported YSFTP_SANITIZER='${YSFTP_SANITIZER}'. Expected OFF, ASAN_UBSAN, or TSAN.")
+  endif()
+endfunction()
+
+function(ysftp_apply_executable_link_options target_name)
+  if(APPLE)
+    target_link_options(${target_name} PRIVATE -Wl,-dead_strip)
+  else()
+    target_link_options(${target_name} PRIVATE
+      -Wl,--gc-sections
+      -Wl,-z,noexecstack
+    )
+    if(NOT YSFTP_STATIC_LINK)
+      target_link_options(${target_name} PRIVATE -Wl,-z,relro -Wl,-z,now)
+    endif()
   endif()
 endfunction()
 
@@ -104,6 +145,17 @@ add_executable(ysftp
 )
 
 ysftp_apply_target_options(ysftp)
+ysftp_apply_executable_link_options(ysftp)
+
+if(YSFTP_ENABLE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT ysftp_ipo_supported OUTPUT ysftp_ipo_error)
+  if(ysftp_ipo_supported)
+    set_property(TARGET ysftp_core ysftp PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+  else()
+    message(WARNING "YSFTP_ENABLE_LTO requested but IPO/LTO is not supported: ${ysftp_ipo_error}")
+  endif()
+endif()
 
 target_link_libraries(ysftp PRIVATE ysftp_core)
 
@@ -146,6 +198,7 @@ if(YSFTP_BUILD_TESTS)
       GTest::gtest_main
   )
   ysftp_apply_target_options(ysftp_tests)
+  ysftp_apply_executable_link_options(ysftp_tests)
 
   include(GoogleTest)
   gtest_discover_tests(ysftp_tests)

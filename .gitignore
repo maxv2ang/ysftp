@@ -1,13 +1,13 @@
-# Build directories
-build/
-build-*/
-cmake-build-*/
-dist/
-out/
+# Build directories (anchored to repository root)
+/build/
+/build-*/
+/cmake-build-*/
+/dist/
+/out/
 
-# Reference codebases & local design docs (not part of ysftp repository)
-references/
-docs/
+# Reference codebases & local design docs (anchored to repository root)
+/references/
+/docs/
 
 # OS & Editor files
 .DS_Store
@@ -15,15 +15,17 @@ Thumbs.db
 *.swp
 *.swo
 *~
-.vscode/
-.idea/
-.cache/
-compile_commands.json
+/.vscode/
+/.idea/
+/.cache/
+/compile_commands.json
 
-# Local secrets & temporary test artifacts
+# Local secrets & temporary test artifacts (never ignore vendored third_party sources)
 *.secret.yaml
 *.local.yaml
 *.key
 *.pem
 *.part
 *.ysftp.part
+!third_party/**/*.pem
+!third_party/**/*.key
