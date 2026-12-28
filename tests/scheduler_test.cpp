@@ -34,9 +34,7 @@ ysftp::ScheduledJob MakeJob(const std::string& task_name, const ysftp::ServerCon
     ysftp::ScheduledJob job;
     job.task_name = task_name;
     job.server = server;
-    job.action = ysftp::TransferAction::kUpload;
-    job.from = from;
-    job.to = "/remote/" + from;
+    job.command = ysftp::UploadPathCommand{from, "/remote/" + from, {}};
     return job;
 }
 
@@ -109,9 +107,9 @@ TEST(SchedulerTest, EnforcesGlobalAndPerServerConcurrencyLimits) {
 
             ysftp::TransferResult res;
             res.server_name = srv_;
-            res.action = job.action;
-            res.local_path = job.from;
-            res.remote_path = job.to;
+            res.action = ysftp::CommandAction(job.command);
+            res.local_path = std::string(ysftp::CommandLocalPath(job.command));
+            res.remote_path = std::string(ysftp::CommandRemotePath(job.command));
             res.bytes_transferred = 100;
             res.status = absl::OkStatus();
             return {std::move(res)};
@@ -172,9 +170,9 @@ TEST(SchedulerTest, RetriesTransientErrorsWithReconnectAndStopsOnFatalErrors) {
         std::vector<ysftp::TransferResult> Execute(const ysftp::ScheduledJob& job) override {
             ysftp::TransferResult res;
             res.server_name = job.server->name;
-            res.action = job.action;
-            res.local_path = job.from;
-            res.remote_path = job.to;
+            res.action = ysftp::CommandAction(job.command);
+            res.local_path = std::string(ysftp::CommandLocalPath(job.command));
+            res.remote_path = std::string(ysftp::CommandRemotePath(job.command));
 
             if (job.task_name == "flaky") {
                 const int n = flaky_->fetch_add(1) + 1;
@@ -282,7 +280,7 @@ TEST(SchedulerTest, FailFastStopsRemainingQueuedJobsAndPreservesMetadata) {
             count_->fetch_add(1);
             ysftp::TransferResult res;
             res.server_name = job.server->name;
-            res.action = job.action;
+            res.action = ysftp::CommandAction(job.command);
             res.status = absl::PermissionDeniedError("denied");
             return {std::move(res)};
         }
@@ -337,6 +335,43 @@ TEST(SchedulerTest, HandlesNullSessionFactoryAndNullSessionGracefully) {
     ASSERT_EQ(null_session_outcomes.size(), 1U);
     ASSERT_EQ(null_session_outcomes[0].results.size(), 1U);
     EXPECT_TRUE(absl::IsInternal(null_session_outcomes[0].results[0].status));
+}
+
+TEST(SchedulerTest, SupportsCustomRetryPolicyStrategy) {
+    const ysftp::ServerConfig srv = MakeServer("web1", 1);
+    const std::vector<ysftp::ScheduledJob> jobs = {MakeJob("no_retry", &srv, "a.bin")};
+
+    std::atomic<int> connect_calls{0};
+    class CountingUnavailableSession final : public ysftp::WorkerSession {
+    public:
+        explicit CountingUnavailableSession(std::atomic<int>* calls) : calls_(calls) {}
+        absl::Status EnsureConnected() override {
+            calls_->fetch_add(1);
+            return absl::UnavailableError("down");
+        }
+        void ResetConnection() override {}
+        std::vector<ysftp::TransferResult> Execute(const ysftp::ScheduledJob&) override {
+            return {};
+        }
+
+    private:
+        std::atomic<int>* calls_;
+    };
+
+    const ysftp::NoRetryPolicy no_retry;
+    ysftp::SchedulerOptions opts;
+    opts.max_concurrency = 1;
+    opts.max_retries = 5;  // Overridden by custom RetryPolicy strategy.
+    opts.retry_policy = &no_retry;
+
+    const auto outcomes = ysftp::RunScheduledJobs(
+        jobs, opts, [&connect_calls](const ysftp::ServerConfig&, const absl::Notification*) {
+            return std::make_unique<CountingUnavailableSession>(&connect_calls);
+        });
+
+    ASSERT_EQ(outcomes.size(), 1U);
+    EXPECT_EQ(outcomes[0].attempts, 1);
+    EXPECT_EQ(connect_calls.load(), 1);
 }
 
 }  // namespace

@@ -12,12 +12,11 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
+#include "ysftp/ssh/auth_chain.h"
 #include "ysftp/ssh/libssh2_error.h"
 #include "ysftp/util/logger.h"
-#include "ysftp/util/path_util.h"
 
 namespace ysftp {
 
@@ -33,18 +32,6 @@ absl::Status EnsureLibssh2Initialized() {
             absl::StrCat("libssh2_init() failed with code ", g_libssh2_init_rc));
     }
     return absl::OkStatus();
-}
-
-bool MethodOffered(absl::string_view methods, absl::string_view target) {
-    if (methods.empty()) {
-        return true;
-    }
-    for (absl::string_view m : absl::StrSplit(methods, ',', absl::SkipEmpty())) {
-        if (m == target) {
-            return true;
-        }
-    }
-    return false;
 }
 
 std::string FormatSha256Fingerprint(LIBSSH2_SESSION* session) {
@@ -190,208 +177,6 @@ absl::Status WaitBeforeDeadline(SshSession& ssh, absl::Time deadline, absl::stri
     return ssh.WaitSocket(rem);
 }
 
-struct KeyboardInteractiveContext {
-    const std::string* password = nullptr;
-};
-
-void KeyboardInteractiveCallback(const char* /*name*/, int /*name_len*/,
-                                 const char* /*instruction*/, int /*instruction_len*/,
-                                 int num_prompts, const LIBSSH2_USERAUTH_KBDINT_PROMPT* prompts,
-                                 LIBSSH2_USERAUTH_KBDINT_RESPONSE* responses, void** abstract) {
-    if (abstract == nullptr || *abstract == nullptr || num_prompts <= 0) {
-        return;
-    }
-    const auto* ctx = static_cast<const KeyboardInteractiveContext*>(*abstract);
-    if (ctx->password == nullptr) {
-        return;
-    }
-    for (int i = 0; i < num_prompts; ++i) {
-        // Only fill non-echo password prompts to avoid leaking password into echoed prompts.
-        if (prompts != nullptr && prompts[i].echo != 0) {
-            continue;
-        }
-        const std::size_t len = ctx->password->size();
-        auto* buf = static_cast<char*>(std::malloc(len + 1));
-        if (buf == nullptr) {
-            continue;
-        }
-        std::memcpy(buf, ctx->password->data(), len);
-        buf[len] = '\0';
-        responses[i].text = buf;
-        responses[i].length = static_cast<unsigned int>(len);
-    }
-}
-
-absl::Status TryPublicKeyFileAuth(SshSession& ssh, absl::string_view user,
-                                  const std::string& priv_key, const char* passphrase,
-                                  absl::Time deadline) {
-    const std::string pub_candidate = absl::StrCat(priv_key, ".pub");
-    std::error_code ec;
-    const bool has_pub = std::filesystem::exists(pub_candidate, ec) && !ec;
-    const char* pub_path = has_pub ? pub_candidate.c_str() : nullptr;
-
-    for (;;) {
-        const int rc = libssh2_userauth_publickey_fromfile_ex(
-            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()), pub_path,
-            priv_key.c_str(), passphrase);
-        if (rc == 0) {
-            YSFTP_LOG_DEBUG << "Authenticated using public key: " << priv_key;
-            return absl::OkStatus();
-        }
-        if (rc == LIBSSH2_ERROR_EAGAIN) {
-            absl::Status wait = WaitBeforeDeadline(ssh, deadline, "Public key authentication");
-            if (!wait.ok()) {
-                return wait;
-            }
-            continue;
-        }
-        return Libssh2SessionError(ssh.raw(), "Public key authentication failed");
-    }
-}
-
-absl::Status TryDefaultKeyFilesAuth(SshSession& ssh, const ServerConfig& server,
-                                    absl::Time deadline) {
-    constexpr absl::string_view kDefaultKeys[] = {
-        "~/.ssh/id_ed25519",
-        "~/.ssh/id_ecdsa",
-        "~/.ssh/id_rsa",
-    };
-    absl::Status last_error = absl::UnauthenticatedError("No default SSH key accepted by server");
-    for (absl::string_view key_tpl : kDefaultKeys) {
-        const std::string key_path = ExpandLocalTilde(key_tpl);
-        std::error_code ec;
-        if (!std::filesystem::exists(key_path, ec) || ec) {
-            continue;
-        }
-        absl::Status st =
-            TryPublicKeyFileAuth(ssh, server.user, key_path, /*passphrase=*/nullptr, deadline);
-        if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
-            return st;
-        }
-        last_error = st;
-    }
-    return last_error;
-}
-
-absl::Status WaitLocalAgentRetry(const SshSession& ssh, absl::Time deadline, absl::string_view op) {
-    if (ssh.cancel_token() != nullptr && ssh.cancel_token()->HasBeenNotified()) {
-        return absl::CancelledError(absl::StrCat(op, " cancelled"));
-    }
-    if (absl::Now() >= deadline) {
-        return absl::DeadlineExceededError(absl::StrCat(op, " timed out"));
-    }
-    absl::SleepFor(absl::Milliseconds(10));
-    return absl::OkStatus();
-}
-
-absl::Status TryAgentAuth(SshSession& ssh, const ServerConfig& server, absl::Time deadline) {
-    LIBSSH2_AGENT* agent = libssh2_agent_init(ssh.raw());
-    if (agent == nullptr) {
-        return absl::UnavailableError("Failed to initialize SSH agent handle");
-    }
-    absl::Cleanup free_agent = [agent] { libssh2_agent_free(agent); };
-
-    for (;;) {
-        const int rc = libssh2_agent_connect(agent);
-        if (rc == 0) {
-            break;
-        }
-        if (rc == LIBSSH2_ERROR_EAGAIN) {
-            absl::Status wait = WaitLocalAgentRetry(ssh, deadline, "SSH agent connect");
-            if (!wait.ok()) {
-                return wait;
-            }
-            continue;
-        }
-        return absl::UnavailableError("Could not connect to ssh-agent");
-    }
-    absl::Cleanup disconnect_agent = [agent] { libssh2_agent_disconnect(agent); };
-
-    for (;;) {
-        const int rc = libssh2_agent_list_identities(agent);
-        if (rc == 0) {
-            break;
-        }
-        if (rc == LIBSSH2_ERROR_EAGAIN) {
-            absl::Status wait = WaitLocalAgentRetry(ssh, deadline, "SSH agent list identities");
-            if (!wait.ok()) {
-                return wait;
-            }
-            continue;
-        }
-        return absl::UnavailableError("Could not list ssh-agent identities");
-    }
-
-    struct libssh2_agent_publickey* identity = nullptr;
-    struct libssh2_agent_publickey* prev_identity = nullptr;
-    while (libssh2_agent_get_identity(agent, &identity, prev_identity) == 0) {
-        prev_identity = identity;
-        for (;;) {
-            const int rc = libssh2_agent_userauth(agent, server.user.c_str(), identity);
-            if (rc == 0) {
-                YSFTP_LOG_DEBUG << "Authenticated using ssh-agent identity";
-                return absl::OkStatus();
-            }
-            if (rc == LIBSSH2_ERROR_EAGAIN) {
-                absl::Status wait = WaitBeforeDeadline(ssh, deadline, "SSH agent authentication");
-                if (!wait.ok()) {
-                    return wait;
-                }
-                continue;
-            }
-            break;
-        }
-    }
-    return absl::UnauthenticatedError("No ssh-agent identity accepted by server");
-}
-
-absl::Status TryPasswordAuth(SshSession& ssh, absl::string_view user, const std::string& password,
-                             absl::Time deadline) {
-    for (;;) {
-        const int rc = libssh2_userauth_password_ex(
-            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()), password.data(),
-            static_cast<unsigned int>(password.size()), nullptr);
-        if (rc == 0) {
-            return absl::OkStatus();
-        }
-        if (rc == LIBSSH2_ERROR_EAGAIN) {
-            absl::Status wait = WaitBeforeDeadline(ssh, deadline, "Password authentication");
-            if (!wait.ok()) {
-                return wait;
-            }
-            continue;
-        }
-        return Libssh2SessionError(ssh.raw(), "Password authentication failed");
-    }
-}
-
-absl::Status TryKeyboardInteractiveAuth(SshSession& ssh, absl::string_view user,
-                                        const std::string& password, absl::Time deadline) {
-    KeyboardInteractiveContext ctx;
-    ctx.password = &password;
-    void** abstract = libssh2_session_abstract(ssh.raw());
-    *abstract = &ctx;
-    absl::Cleanup reset_abstract = [abstract] { *abstract = nullptr; };
-
-    for (;;) {
-        const int rc = libssh2_userauth_keyboard_interactive_ex(
-            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()),
-            &KeyboardInteractiveCallback);
-        if (rc == 0) {
-            return absl::OkStatus();
-        }
-        if (rc == LIBSSH2_ERROR_EAGAIN) {
-            absl::Status wait =
-                WaitBeforeDeadline(ssh, deadline, "Keyboard-interactive authentication");
-            if (!wait.ok()) {
-                return wait;
-            }
-            continue;
-        }
-        return Libssh2SessionError(ssh.raw(), "Keyboard-interactive authentication failed");
-    }
-}
-
 absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Time deadline) {
     std::string offered_methods;
     for (;;) {
@@ -416,53 +201,12 @@ absl::Status Authenticate(SshSession& ssh, const ServerConfig& server, absl::Tim
 
     YSFTP_LOG_DEBUG << "Server " << server.name << " offered auth methods: " << offered_methods;
 
-    absl::Status last_error = absl::UnauthenticatedError(
-        absl::StrCat("Authentication failed for ", server.user, "@", server.host));
-
-    if (server.private_key.has_value() && MethodOffered(offered_methods, "publickey")) {
-        const char* passphrase =
-            server.passphrase.has_value() ? server.passphrase->c_str() : nullptr;
-        absl::Status st =
-            TryPublicKeyFileAuth(ssh, server.user, *server.private_key, passphrase, deadline);
-        if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
-            return st;
-        }
-        last_error = std::move(st);
-    }
-
-    if (!server.private_key.has_value() && !server.password.has_value() &&
-        MethodOffered(offered_methods, "publickey")) {
-        absl::Status agent_st = TryAgentAuth(ssh, server, deadline);
-        if (agent_st.ok() || absl::IsCancelled(agent_st) || absl::IsDeadlineExceeded(agent_st)) {
-            return agent_st;
-        }
-        absl::Status default_key_st = TryDefaultKeyFilesAuth(ssh, server, deadline);
-        if (default_key_st.ok() || absl::IsCancelled(default_key_st) ||
-            absl::IsDeadlineExceeded(default_key_st)) {
-            return default_key_st;
-        }
-        last_error = std::move(default_key_st);
-    }
-
-    if (server.password.has_value()) {
-        if (MethodOffered(offered_methods, "password")) {
-            absl::Status st = TryPasswordAuth(ssh, server.user, *server.password, deadline);
-            if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
-                return st;
-            }
-            last_error = std::move(st);
-        }
-        if (MethodOffered(offered_methods, "keyboard-interactive")) {
-            absl::Status st =
-                TryKeyboardInteractiveAuth(ssh, server.user, *server.password, deadline);
-            if (st.ok() || absl::IsCancelled(st) || absl::IsDeadlineExceeded(st)) {
-                return st;
-            }
-            last_error = std::move(st);
-        }
-    }
-
-    return last_error;
+    AuthContext ctx;
+    ctx.ssh = &ssh;
+    ctx.server = &server;
+    ctx.offered_methods = offered_methods;
+    ctx.deadline = deadline;
+    return DefaultAuthChain().Execute(ctx);
 }
 
 }  // namespace

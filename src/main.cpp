@@ -1,11 +1,9 @@
-#include <algorithm>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
-#include <filesystem>
 #include <string>
-#include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -17,11 +15,10 @@
 #include "ysftp/config/config.h"
 #include "ysftp/config/defaults.h"
 #include "ysftp/transfer/connection.h"
+#include "ysftp/transfer/planner.h"
 #include "ysftp/transfer/progress.h"
 #include "ysftp/transfer/scheduler.h"
-#include "ysftp/util/local_walk.h"
 #include "ysftp/util/logger.h"
-#include "ysftp/util/path_util.h"
 #include "ysftp/util/signal_handler.h"
 #include "ysftp/version.h"
 
@@ -53,23 +50,32 @@ struct ServerSummary {
     absl::Duration elapsed = absl::ZeroDuration();
 };
 
-std::string InferLocalDirFallbackName(const std::string& expanded_local) {
-    absl::string_view trimmed = expanded_local;
-    while (trimmed.size() > 1 && trimmed.back() == '/') {
-        trimmed.remove_suffix(1);
+absl::StatusOr<ysftp::ScopedLogger> InitCliLogger(bool show_version, bool dry_run) {
+    auto parsed_level = ysftp::ParseLogLevel(absl::GetFlag(FLAGS_log_level));
+    if (!parsed_level.ok()) {
+        auto fallback = ysftp::ScopedLogger::Init({});
+        if (fallback.ok()) {
+            YSFTP_LOG_ERROR << parsed_level.status().message();
+        }
+        return parsed_level.status();
     }
-    std::string name = std::filesystem::path(std::string(trimmed)).filename().string();
-    if (name.empty() || name == "." || name == "..") {
-        std::error_code ec;
-        const std::filesystem::path canon = std::filesystem::weakly_canonical(expanded_local, ec);
-        if (!ec) {
-            name = canon.filename().string();
+
+    ysftp::LogOptions log_opts;
+    log_opts.level = *parsed_level;
+    // Explicit query/preview modes always require at least INFO output so results aren't hidden.
+    if ((show_version || dry_run) && log_opts.level > ysftp::LogLevel::kInfo) {
+        log_opts.level = ysftp::LogLevel::kInfo;
+    }
+    log_opts.log_file = absl::GetFlag(FLAGS_log_file);
+
+    auto logger = ysftp::ScopedLogger::Init(log_opts);
+    if (!logger.ok()) {
+        auto fallback = ysftp::ScopedLogger::Init({});
+        if (fallback.ok()) {
+            YSFTP_LOG_ERROR << logger.status().message();
         }
     }
-    if (name.empty() || name == "/" || name == "." || name == "..") {
-        return "";
-    }
-    return name;
+    return logger;
 }
 
 void LogJobOutcome(const ysftp::JobOutcome& outcome) {
@@ -131,264 +137,19 @@ void LogPerServerSummary(const std::vector<std::string>& server_order,
     }
 }
 
-int RunMain(int argc, char* argv[]) {
-    std::signal(SIGPIPE, SIG_IGN);
-
-    const std::string banner = ysftp::BuildVersionBanner();
-    absl::SetProgramUsageMessage(banner);
-    const std::vector<char*> positional_args = absl::ParseCommandLine(argc, argv);
-
-    auto parsed_level = ysftp::ParseLogLevel(absl::GetFlag(FLAGS_log_level));
-    if (!parsed_level.ok()) {
-        auto fallback_logger = ysftp::ScopedLogger::Init({});
-        if (fallback_logger.ok()) {
-            YSFTP_LOG_ERROR << parsed_level.status().message();
-        }
-        return kExitConfigError;
-    }
-
-    const bool show_version = absl::GetFlag(FLAGS_show_version);
-    const bool dry_run = absl::GetFlag(FLAGS_dry_run);
-
-    ysftp::LogOptions log_opts;
-    log_opts.level = *parsed_level;
-    // Explicit query/preview modes always require at least INFO output so results aren't hidden.
-    if ((show_version || dry_run) && log_opts.level > ysftp::LogLevel::kInfo) {
-        log_opts.level = ysftp::LogLevel::kInfo;
-    }
-    log_opts.log_file = absl::GetFlag(FLAGS_log_file);
-
-    auto logger = ysftp::ScopedLogger::Init(log_opts);
-    if (!logger.ok()) {
-        auto fallback_logger = ysftp::ScopedLogger::Init({});
-        if (fallback_logger.ok()) {
-            YSFTP_LOG_ERROR << logger.status().message();
-        }
-        return kExitConfigError;
-    }
-
-    if (positional_args.size() > 1) {
-        YSFTP_LOG_ERROR << "Unexpected positional argument '" << positional_args[1]
-                        << "'. Use --config=<path> to specify the YAML config file.";
-        return kExitConfigError;
-    }
-
-    if (show_version) {
-        YSFTP_LOG_INFO << banner;
-        return kExitOk;
-    }
-
-    const int concurrency = absl::GetFlag(FLAGS_concurrency);
-    if (concurrency <= 0) {
-        YSFTP_LOG_ERROR << "--concurrency must be a positive integer.";
-        return kExitConfigError;
-    }
-
-    const std::string config_path = absl::GetFlag(FLAGS_config);
-    if (config_path.empty()) {
-        YSFTP_LOG_ERROR << "--config=<path> is required. Run with --show_version or --help.";
-        return kExitConfigError;
-    }
-
-    auto config = ysftp::LoadConfigFromFile(config_path);
-    if (!config.ok()) {
-        YSFTP_LOG_ERROR << "Config error: " << config.status().message();
-        return kExitConfigError;
-    }
-
-    const std::string filter_task = absl::GetFlag(FLAGS_task);
-    const std::string filter_server = absl::GetFlag(FLAGS_server);
-
-    YSFTP_LOG_DEBUG << '\n' << ysftp::RedactedConfigSummary(*config);
-
-    struct PlannedRun {
-        const ysftp::TaskConfig* task = nullptr;
-        const ysftp::ServerConfig* server = nullptr;
-        std::string resolved_from;
-        std::string resolved_to;
-    };
-
-    std::vector<PlannedRun> plan;
-    for (const ysftp::TaskConfig& task : config->tasks) {
-        if (!filter_task.empty() && task.name != filter_task) {
-            continue;
-        }
-        for (const std::string& server_name : task.servers) {
-            if (!filter_server.empty() && server_name != filter_server) {
-                continue;
-            }
-            const ysftp::ServerConfig& server = config->servers.at(server_name);
-            const std::string expanded_from =
-                ysftp::ExpandPathTemplate(task.from, server.name, server.host, /*basename=*/"");
-            const absl::string_view src_base = ysftp::RemoteBasename(expanded_from);
-            const std::string expanded_to =
-                ysftp::ExpandPathTemplate(task.to, server.name, server.host, src_base);
-            plan.push_back(PlannedRun{&task, &server, expanded_from, expanded_to});
-        }
-    }
-
-    if (plan.empty()) {
-        YSFTP_LOG_ERROR << "No tasks matched the specified filters.";
-        return kExitConfigError;
-    }
-
-    if (dry_run) {
-        YSFTP_LOG_INFO << "[dry-run] Planned " << plan.size() << " transfer task(s):";
-        absl::flat_hash_map<std::pair<const ysftp::TaskConfig*, std::string>,
-                            ysftp::LocalWalkResult>
-            dry_run_walk_cache;
-        for (const PlannedRun& item : plan) {
-            YSFTP_LOG_INFO << "  [" << item.server->name << "] " << item.task->name << ": "
-                           << ysftp::ToString(item.task->action) << " " << item.resolved_from
-                           << " -> " << (item.resolved_to.empty() ? "<default>" : item.resolved_to)
-                           << " (on_exists=" << ysftp::ToString(item.task->on_exists) << ")";
-            if (item.task->action == ysftp::TransferAction::kUpload) {
-                const std::string expanded_src = ysftp::ExpandLocalTilde(item.resolved_from);
-                std::error_code ec;
-                if (std::filesystem::is_directory(expanded_src, ec) && !ec) {
-                    const auto cache_key = std::make_pair(item.task, expanded_src);
-                    auto [it, inserted] = dry_run_walk_cache.try_emplace(cache_key);
-                    if (inserted) {
-                        ysftp::LocalWalkOptions walk_opts;
-                        walk_opts.include = item.task->include;
-                        walk_opts.exclude = item.task->exclude;
-                        it->second = ysftp::WalkLocalDirectory(expanded_src, walk_opts);
-                    }
-                    const ysftp::LocalWalkResult& walk = it->second;
-                    for (const ysftp::LocalWalkEntry& entry : walk.entries) {
-                        if (entry.is_empty_dir) {
-                            YSFTP_LOG_INFO << "      + " << entry.rel_posix << "/ (empty dir)";
-                        } else {
-                            YSFTP_LOG_INFO << "      + " << entry.rel_posix;
-                        }
-                    }
-                    for (const ysftp::LocalWalkError& err : walk.errors) {
-                        YSFTP_LOG_WARN << "      ! " << err.status.message();
-                    }
-                }
-            }
-        }
-        return kExitOk;
-    }
-
-    ysftp::SignalInterruptWatcher signal_watcher;
-    ysftp::ProgressReporter progress(/*enabled=*/!absl::GetFlag(FLAGS_no_progress));
-    const bool compute_sha256 = absl::GetFlag(FLAGS_sha256);
-
-    // Expand local directory upload tasks into individual file/empty-dir jobs so multi-worker
-    // scheduling can parallelize uploads within a single directory and retry failed files cleanly.
-    std::vector<ysftp::ScheduledJob> jobs;
+int SummarizeAndComputeExitCode(const ysftp::AppConfig& config,
+                                const std::vector<ysftp::PlanError>& preflight_errors,
+                                const std::vector<ysftp::JobOutcome>& outcomes, bool interrupted) {
     absl::flat_hash_map<std::string, ServerSummary> per_server;
-    absl::flat_hash_map<std::pair<const ysftp::TaskConfig*, std::string>, ysftp::LocalWalkResult>
-        walk_cache;
-    int preflight_failed = 0;
-
-    for (const PlannedRun& item : plan) {
-        ysftp::TransferOptions base_opts;
-        base_opts.on_exists = item.task->on_exists;
-        base_opts.compute_sha256 = compute_sha256;
-        base_opts.include = item.task->include;
-        base_opts.exclude = item.task->exclude;
-
-        if (item.task->action == ysftp::TransferAction::kUpload) {
-            const std::string expanded_src = ysftp::ExpandLocalTilde(item.resolved_from);
-            std::error_code ec;
-            if (std::filesystem::is_directory(expanded_src, ec) && !ec) {
-                std::string remote_root = item.resolved_to;
-                if (remote_root.empty()) {
-                    remote_root = InferLocalDirFallbackName(expanded_src);
-                    if (remote_root.empty()) {
-                        YSFTP_LOG_ERROR << absl::StrFormat(
-                            "[FAIL] [%s] %s (upload): Cannot infer remote directory name for %s",
-                            item.server->name, item.task->name, expanded_src);
-                        ++preflight_failed;
-                        ++per_server[item.server->name].failed;
-                        continue;
-                    }
-                }
-
-                const auto cache_key = std::make_pair(item.task, expanded_src);
-                auto [it, inserted] = walk_cache.try_emplace(cache_key);
-                if (inserted) {
-                    ysftp::LocalWalkOptions walk_opts;
-                    walk_opts.include = item.task->include;
-                    walk_opts.exclude = item.task->exclude;
-                    walk_opts.cancel = signal_watcher.cancel_token();
-                    it->second = ysftp::WalkLocalDirectory(expanded_src, walk_opts);
-                }
-                const ysftp::LocalWalkResult& walk = it->second;
-                for (const ysftp::LocalWalkError& err : walk.errors) {
-                    YSFTP_LOG_ERROR
-                        << absl::StrFormat("[FAIL] [%s] %s (upload): %s", item.server->name,
-                                           item.task->name, err.status.message());
-                    ++preflight_failed;
-                    ++per_server[item.server->name].failed;
-                }
-                if (walk.cancelled) {
-                    break;
-                }
-
-                if (walk.entries.empty() && item.task->include.empty()) {
-                    ysftp::ScheduledJob root_job;
-                    root_job.task_name = item.task->name;
-                    root_job.server = item.server;
-                    root_job.action = ysftp::TransferAction::kUpload;
-                    root_job.from = expanded_src;
-                    root_job.to = remote_root;
-                    root_job.create_empty_dir_only = true;
-                    root_job.transfer_options = base_opts;
-                    jobs.push_back(std::move(root_job));
-                } else {
-                    for (const ysftp::LocalWalkEntry& entry : walk.entries) {
-                        ysftp::ScheduledJob file_job;
-                        file_job.task_name = item.task->name;
-                        file_job.server = item.server;
-                        file_job.action = ysftp::TransferAction::kUpload;
-                        file_job.from = entry.full_path.string();
-                        file_job.to = ysftp::JoinRemotePath(remote_root, entry.rel_posix);
-                        file_job.create_empty_dir_only = entry.is_empty_dir;
-                        file_job.transfer_options = base_opts;
-                        jobs.push_back(std::move(file_job));
-                    }
-                }
-                continue;
-            }
-        }
-
-        ysftp::ScheduledJob job;
-        job.task_name = item.task->name;
-        job.server = item.server;
-        job.action = item.task->action;
-        job.from = item.resolved_from;
-        job.to = item.resolved_to;
-        job.transfer_options = base_opts;
-        jobs.push_back(std::move(job));
-    }
-
-    // Enable live single-file progress bar only when executing serially so concurrent workers
-    // do not fight over a single TTY status line.
-    const bool single_worker = (concurrency == 1 || jobs.size() <= 1);
-    if (single_worker) {
-        for (ysftp::ScheduledJob& job : jobs) {
-            job.transfer_options.progress = &progress;
-        }
-    }
-
-    ysftp::SchedulerOptions sched_opts;
-    sched_opts.max_concurrency = concurrency;
-    sched_opts.max_retries = ysftp::defaults::kMaxRetries;
-    sched_opts.initial_backoff = ysftp::defaults::kRetryInitialBackoff;
-    sched_opts.fail_fast = ysftp::defaults::kFailFast;
-    sched_opts.cancel = signal_watcher.cancel_token();
-
-    const std::vector<ysftp::JobOutcome> outcomes =
-        ysftp::RunSftpJobs(jobs, sched_opts, LogJobOutcome);
-
     int succeeded = 0;
     int skipped = 0;
-    int failed = preflight_failed;
+    int failed = static_cast<int>(preflight_errors.size());
     bool saw_connect_auth_error = false;
-    bool saw_transfer_error = preflight_failed > 0;
+    bool saw_transfer_error = !preflight_errors.empty();
+
+    for (const ysftp::PlanError& err : preflight_errors) {
+        ++per_server[err.server_name].failed;
+    }
 
     for (const ysftp::JobOutcome& outcome : outcomes) {
         if (outcome.results.empty() || outcome.server_name.empty()) {
@@ -421,9 +182,9 @@ int RunMain(int argc, char* argv[]) {
         }
     }
 
-    LogPerServerSummary(config->server_order, per_server);
+    LogPerServerSummary(config.server_order, per_server);
 
-    if (signal_watcher.interrupted()) {
+    if (interrupted) {
         YSFTP_LOG_WARN << absl::StrFormat(
             "Interrupted by signal. Summary: %d succeeded, %d skipped, %d failed", succeeded,
             skipped, failed);
@@ -439,6 +200,103 @@ int RunMain(int argc, char* argv[]) {
         return kExitConnectAuthError;
     }
     return kExitTransferError;
+}
+
+int RunMain(int argc, char* argv[]) {
+    std::signal(SIGPIPE, SIG_IGN);
+
+    const std::string banner = ysftp::BuildVersionBanner();
+    absl::SetProgramUsageMessage(banner);
+    const std::vector<char*> positional_args = absl::ParseCommandLine(argc, argv);
+
+    const bool show_version = absl::GetFlag(FLAGS_show_version);
+    const bool dry_run = absl::GetFlag(FLAGS_dry_run);
+    auto logger = InitCliLogger(show_version, dry_run);
+    if (!logger.ok()) {
+        return kExitConfigError;
+    }
+
+    if (positional_args.size() > 1) {
+        YSFTP_LOG_ERROR << "Unexpected positional argument '" << positional_args[1]
+                        << "'. Use --config=<path> to specify the YAML config file.";
+        return kExitConfigError;
+    }
+    if (show_version) {
+        YSFTP_LOG_INFO << banner;
+        return kExitOk;
+    }
+
+    const int concurrency = absl::GetFlag(FLAGS_concurrency);
+    if (concurrency <= 0) {
+        YSFTP_LOG_ERROR << "--concurrency must be a positive integer.";
+        return kExitConfigError;
+    }
+
+    const std::string config_path = absl::GetFlag(FLAGS_config);
+    if (config_path.empty()) {
+        YSFTP_LOG_ERROR << "--config=<path> is required. Run with --show_version or --help.";
+        return kExitConfigError;
+    }
+
+    auto config = ysftp::LoadConfigFromFile(config_path);
+    if (!config.ok()) {
+        YSFTP_LOG_ERROR << "Config error: " << config.status().message();
+        return kExitConfigError;
+    }
+    YSFTP_LOG_DEBUG << '\n' << ysftp::RedactedConfigSummary(*config);
+
+    const ysftp::PlanFilter filter{absl::GetFlag(FLAGS_task), absl::GetFlag(FLAGS_server)};
+    const std::vector<ysftp::PlannedTask> plan = ysftp::TransferPlanner::BuildPlan(*config, filter);
+    if (plan.empty()) {
+        YSFTP_LOG_ERROR << "No tasks matched the specified filters.";
+        return kExitConfigError;
+    }
+    if (dry_run) {
+        ysftp::TransferPlanner::LogDryRunPreview(plan);
+        return kExitOk;
+    }
+
+    ysftp::SignalInterruptWatcher signal_watcher;
+    ysftp::ProgressReporter progress(/*enabled=*/!absl::GetFlag(FLAGS_no_progress));
+
+    ysftp::JobBuildOptions build_opts;
+    build_opts.compute_sha256 = absl::GetFlag(FLAGS_sha256);
+    build_opts.cancel = signal_watcher.cancel_token();
+
+    ysftp::JobBuildResult built = ysftp::TransferPlanner::ExpandToJobs(plan, build_opts);
+    for (const ysftp::PlanError& err : built.preflight_errors) {
+        YSFTP_LOG_ERROR << absl::StrFormat("[FAIL] [%s] %s (upload): %s", err.server_name,
+                                           err.task_name, err.status.message());
+    }
+    if (built.cancelled || signal_watcher.interrupted()) {
+        return SummarizeAndComputeExitCode(*config, built.preflight_errors, {},
+                                           /*interrupted=*/true);
+    }
+
+    // Enable live single-file progress bar only when executing serially so concurrent workers
+    // do not fight over a single TTY status line.
+    if (concurrency == 1 || built.jobs.size() <= 1) {
+        for (ysftp::ScheduledJob& job : built.jobs) {
+            if (auto* up = std::get_if<ysftp::UploadPathCommand>(&job.command)) {
+                up->options.progress = &progress;
+            } else if (auto* dn = std::get_if<ysftp::DownloadPathCommand>(&job.command)) {
+                dn->options.progress = &progress;
+            }
+        }
+    }
+
+    ysftp::SchedulerOptions sched_opts;
+    sched_opts.max_concurrency = concurrency;
+    sched_opts.max_retries = ysftp::defaults::kMaxRetries;
+    sched_opts.initial_backoff = ysftp::defaults::kRetryInitialBackoff;
+    sched_opts.fail_fast = ysftp::defaults::kFailFast;
+    sched_opts.cancel = signal_watcher.cancel_token();
+
+    const std::vector<ysftp::JobOutcome> outcomes =
+        ysftp::RunSftpJobs(built.jobs, sched_opts, LogJobOutcome);
+
+    return SummarizeAndComputeExitCode(*config, built.preflight_errors, outcomes,
+                                       signal_watcher.interrupted());
 }
 
 }  // namespace

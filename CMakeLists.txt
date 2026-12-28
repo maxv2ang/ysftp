@@ -96,13 +96,18 @@ endfunction()
 add_library(ysftp_core STATIC
   src/config/config.cpp
   src/net/tcp_socket.cpp
+  src/ssh/auth_chain.cpp
   src/ssh/libssh2_error.cpp
   src/ssh/sftp_client.cpp
   src/ssh/ssh_session.cpp
   src/transfer/conflict.cpp
   src/transfer/connection.cpp
+  src/transfer/file_transfer_template.cpp
+  src/transfer/planner.cpp
   src/transfer/progress.cpp
+  src/transfer/retry_policy.cpp
   src/transfer/scheduler.cpp
+  src/transfer/transfer_observer.cpp
   src/util/checksum.cpp
   src/util/glob.cpp
   src/util/local_walk.cpp
@@ -191,6 +196,7 @@ if(YSFTP_BUILD_TESTS)
   find_package(GTest REQUIRED)
 
   add_executable(ysftp_tests
+    tests/auth_chain_test.cpp
     tests/checksum_test.cpp
     tests/config_test.cpp
     tests/conflict_test.cpp
@@ -199,9 +205,11 @@ if(YSFTP_BUILD_TESTS)
     tests/local_walk_test.cpp
     tests/logger_test.cpp
     tests/path_util_test.cpp
+    tests/planner_test.cpp
     tests/progress_test.cpp
     tests/scheduler_test.cpp
     tests/smoke_test.cpp
+    tests/transfer_observer_test.cpp
   )
   target_link_libraries(ysftp_tests
     PRIVATE

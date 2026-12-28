@@ -1,49 +1,109 @@
 #include "ysftp/transfer/conflict.h"
 
+#include <memory>
+
 #include "absl/strings/str_cat.h"
 
 namespace ysftp {
 
-ConflictDecision DecideConflict(ConflictPolicy policy, const FileMetadata& src,
-                                const FileMetadata& dst) {
-    if (!dst.exists) {
-        return ConflictDecision{ConflictAction::kTransferFull, 0, "destination does not exist"};
+namespace {
+
+class OverwriteConflictStrategy final : public ConflictStrategy {
+public:
+    ConflictDecision Decide(const FileMetadata& /*src*/, const FileMetadata& dst) const override {
+        if (!dst.exists) {
+            return ConflictDecision{ConflictAction::kTransferFull, 0, "destination does not exist"};
+        }
+        return ConflictDecision{ConflictAction::kTransferFull, 0, "overwrite policy"};
     }
+};
+
+class SkipConflictStrategy final : public ConflictStrategy {
+public:
+    ConflictDecision Decide(const FileMetadata& /*src*/, const FileMetadata& dst) const override {
+        if (!dst.exists) {
+            return ConflictDecision{ConflictAction::kTransferFull, 0, "destination does not exist"};
+        }
+        return ConflictDecision{ConflictAction::kSkip, 0, "destination already exists"};
+    }
+};
+
+class NewerConflictStrategy final : public ConflictStrategy {
+public:
+    ConflictDecision Decide(const FileMetadata& src, const FileMetadata& dst) const override {
+        if (!dst.exists) {
+            return ConflictDecision{ConflictAction::kTransferFull, 0, "destination does not exist"};
+        }
+        if (dst.mtime >= src.mtime) {
+            return ConflictDecision{ConflictAction::kSkip, 0, "destination is newer or same mtime"};
+        }
+        return ConflictDecision{ConflictAction::kTransferFull, 0, "source is newer"};
+    }
+};
+
+class ResumeConflictStrategy final : public ConflictStrategy {
+public:
+    ConflictDecision Decide(const FileMetadata& src, const FileMetadata& dst) const override {
+        if (!dst.exists) {
+            return ConflictDecision{ConflictAction::kTransferFull, 0, "destination does not exist"};
+        }
+        if (dst.size == src.size) {
+            return ConflictDecision{ConflictAction::kSkip, dst.size,
+                                    "destination already matches source size"};
+        }
+        if (dst.size > src.size) {
+            return ConflictDecision{
+                ConflictAction::kErrorDstLarger, 0,
+                absl::StrCat("destination size (", dst.size, ") exceeds source size (", src.size,
+                             "); refusing to resume")};
+        }
+        if (dst.size == 0) {
+            return ConflictDecision{ConflictAction::kTransferFull, 0,
+                                    "destination is empty; starting full transfer"};
+        }
+        return ConflictDecision{ConflictAction::kResume, dst.size,
+                                absl::StrCat("resuming from offset ", dst.size)};
+    }
+};
+
+}  // namespace
+
+const ConflictStrategy& GetConflictStrategy(ConflictPolicy policy) {
+    static const OverwriteConflictStrategy kOverwrite;
+    static const SkipConflictStrategy kSkip;
+    static const NewerConflictStrategy kNewer;
+    static const ResumeConflictStrategy kResume;
 
     switch (policy) {
         case ConflictPolicy::kOverwrite:
-            return ConflictDecision{ConflictAction::kTransferFull, 0, "overwrite policy"};
-
+            return kOverwrite;
         case ConflictPolicy::kSkip:
-            return ConflictDecision{ConflictAction::kSkip, 0, "destination already exists"};
-
+            return kSkip;
         case ConflictPolicy::kNewer:
-            if (dst.mtime >= src.mtime) {
-                return ConflictDecision{ConflictAction::kSkip, 0,
-                                        "destination is newer or same mtime"};
-            }
-            return ConflictDecision{ConflictAction::kTransferFull, 0, "source is newer"};
-
+            return kNewer;
         case ConflictPolicy::kResume:
-            if (dst.size == src.size) {
-                return ConflictDecision{ConflictAction::kSkip, dst.size,
-                                        "destination already matches source size"};
-            }
-            if (dst.size > src.size) {
-                return ConflictDecision{
-                    ConflictAction::kErrorDstLarger, 0,
-                    absl::StrCat("destination size (", dst.size, ") exceeds source size (",
-                                 src.size, "); refusing to resume")};
-            }
-            if (dst.size == 0) {
-                return ConflictDecision{ConflictAction::kTransferFull, 0,
-                                        "destination is empty; starting full transfer"};
-            }
-            return ConflictDecision{ConflictAction::kResume, dst.size,
-                                    absl::StrCat("resuming from offset ", dst.size)};
+            return kResume;
     }
+    return kOverwrite;
+}
 
-    return ConflictDecision{ConflictAction::kTransferFull, 0, "default overwrite"};
+std::unique_ptr<ConflictStrategy> CreateConflictStrategy(ConflictPolicy policy) {
+    switch (policy) {
+        case ConflictPolicy::kOverwrite:
+            return std::make_unique<OverwriteConflictStrategy>();
+        case ConflictPolicy::kSkip:
+            return std::make_unique<SkipConflictStrategy>();
+        case ConflictPolicy::kNewer:
+            return std::make_unique<NewerConflictStrategy>();
+        case ConflictPolicy::kResume:
+            return std::make_unique<ResumeConflictStrategy>();
+    }
+    return std::make_unique<OverwriteConflictStrategy>();
+}
+
+ConflictDecision DecideConflict(ConflictPolicy policy, const FileMetadata& src,
+                                const FileMetadata& dst) {
+    return GetConflictStrategy(policy).Decide(src, dst);
 }
 
 }  // namespace ysftp

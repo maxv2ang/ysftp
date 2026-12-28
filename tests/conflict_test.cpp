@@ -66,4 +66,15 @@ TEST(ConflictTest, ResumePolicyHandlesEmptyPartialCompleteAndLarger) {
     EXPECT_EQ(larger_dst.action, ysftp::ConflictAction::kErrorDstLarger);
 }
 
+TEST(ConflictTest, GetConflictStrategyReturnsReusableStatelessInstances) {
+    const ysftp::ConflictStrategy& first =
+        ysftp::GetConflictStrategy(ysftp::ConflictPolicy::kResume);
+    const ysftp::ConflictStrategy& second =
+        ysftp::GetConflictStrategy(ysftp::ConflictPolicy::kResume);
+    EXPECT_EQ(&first, &second);
+    const ysftp::ConflictDecision d = first.Decide({true, 100, 10}, {true, 50, 10});
+    EXPECT_EQ(d.action, ysftp::ConflictAction::kResume);
+    EXPECT_EQ(d.start_offset, 50U);
+}
+
 }  // namespace

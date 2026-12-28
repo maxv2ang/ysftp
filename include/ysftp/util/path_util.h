@@ -15,6 +15,10 @@ enum class DestinationKind {
 // Expands a leading '~' or '~/' to the local user's $HOME directory.
 std::string ExpandLocalTilde(absl::string_view path);
 
+// Infers a safe remote directory basename from an expanded local directory path.
+// Returns an empty string if no safe directory name can be inferred (e.g. "/").
+std::string InferLocalDirFallbackName(absl::string_view expanded_local);
+
 // Normalizes a POSIX remote path (collapses redundant '/', removes trailing '/' except for root).
 std::string NormalizeRemotePath(absl::string_view path);
 

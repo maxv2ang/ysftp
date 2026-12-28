@@ -43,6 +43,26 @@ std::string ExpandLocalTilde(absl::string_view path) {
     return absl::StrCat(home_sv, path.substr(1));
 }
 
+std::string InferLocalDirFallbackName(absl::string_view expanded_local) {
+    absl::string_view trimmed = expanded_local;
+    while (trimmed.size() > 1 && trimmed.back() == '/') {
+        trimmed.remove_suffix(1);
+    }
+    std::string name = std::filesystem::path(std::string(trimmed)).filename().string();
+    if (name.empty() || name == "." || name == "..") {
+        std::error_code ec;
+        const std::filesystem::path canon =
+            std::filesystem::weakly_canonical(std::string(expanded_local), ec);
+        if (!ec) {
+            name = canon.filename().string();
+        }
+    }
+    if (!IsSafeFilename(name)) {
+        return "";
+    }
+    return name;
+}
+
 std::string NormalizeRemotePath(absl::string_view path) {
     if (path.empty()) {
         return "";

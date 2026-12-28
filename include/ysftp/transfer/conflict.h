@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "ysftp/config/defaults.h"
@@ -26,7 +27,21 @@ struct ConflictDecision {
     std::string reason;
 };
 
-// Evaluates how to handle an upload or download given policy and source/destination metadata.
+// Strategy interface for resolving destination file conflicts.
+class ConflictStrategy {
+public:
+    virtual ~ConflictStrategy() = default;
+
+    virtual ConflictDecision Decide(const FileMetadata& src, const FileMetadata& dst) const = 0;
+};
+
+// Returns a shared stateless strategy instance for a built-in ConflictPolicy (zero allocation).
+const ConflictStrategy& GetConflictStrategy(ConflictPolicy policy);
+
+// Factory Method returning a freshly allocated strategy corresponding to a built-in ConflictPolicy.
+std::unique_ptr<ConflictStrategy> CreateConflictStrategy(ConflictPolicy policy);
+
+// Convenience facade evaluating a conflict using the strategy for policy.
 ConflictDecision DecideConflict(ConflictPolicy policy, const FileMetadata& src,
                                 const FileMetadata& dst);
 
