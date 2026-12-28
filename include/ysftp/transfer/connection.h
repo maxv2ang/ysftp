@@ -23,6 +23,10 @@ struct TransferOptions {
     bool preserve_mode = defaults::kPreserveMode;
     bool follow_symlinks = defaults::kFollowSymlinks;
     bool compute_sha256 = false;
+    // Internal hint set by directory expansion: remote_path is already an exact destination file
+    // path (never an existing directory to upload into). With on_exists=overwrite this lets the
+    // upload skip the remote destination Stat round-trip entirely.
+    bool remote_is_exact_file = false;
     std::vector<std::string> include;
     std::vector<std::string> exclude;
     ProgressReporter* progress = nullptr;  // Optional non-owning observer.
@@ -82,7 +86,6 @@ public:
                                         const TransferOptions& options = {});
 
 private:
-    std::vector<char>& AcquireIoBuffer();
     std::string ResolveRemoteDirectoryRoot(absl::string_view remote_path,
                                            absl::string_view fallback_dir_name) const;
 

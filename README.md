@@ -6,9 +6,9 @@ A **C++17** command-line SFTP client for uploading and downloading files and dir
 
 ## Features
 
-- **Beginner-friendly multi-server YAML**: Sensible engineering defaults (timeouts, 512 KiB sliding I/O buffer, `TCP_NODELAY`, SSH keepalive, automatic parent directory creation, POSIX permission & mtime preservation) are built in—just specify `servers` and `tasks`.
+- **Beginner-friendly multi-server YAML**: Sensible engineering defaults (timeouts, adaptive sliding I/O buffer up to 4 MiB, `TCP_NODELAY`, SSH keepalive, automatic parent directory creation, POSIX permission & mtime preservation) are built in—just specify `servers` and `tasks`.
 - **Automatic file & recursive directory sync**: Detects single files vs. directories automatically, supports glob `include`/`exclude` filtering (`*`, `?`, `**`), directory subtree pruning, empty directory sync, remote `mkdir -p` caching, and symlink-cycle protection.
-- **High-throughput reliable transfer engine**: Non-blocking POSIX sockets + 512 KiB sliding window I/O (`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`), atomic `.ysftp.part` writes, conflict policies (`overwrite`, `skip`, `resume`, `newer`), optional streaming SHA-256 verification, live TTY progress bar, and instant `Ctrl+C` cancellation.
+- **High-throughput reliable transfer engine**: Non-blocking POSIX sockets + adaptive sliding window I/O up to 4 MiB (`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`), atomic `.ysftp.part` writes, conflict policies (`overwrite`, `skip`, `resume`, `newer`), optional streaming SHA-256 verification, live TTY progress bar, and instant `Ctrl+C` cancellation.
 - **Concurrent worker pool & retry backoff**: Multi-threaded scheduler respecting both global `--concurrency` and per-server `max_connections`, reusing SSH/SFTP sessions per worker, with exponential backoff retry (1s → 2s → 4s) on transient network failures.
 - **Multi-host broadcast & unified logging**: Target a single server (`server: web1`), a list (`servers: [web1, web2]`), or every server (`servers: all`), expand `{server}`, `{host}`, `{basename}` placeholders, and control structured logs via `--log_level` and `--log_file`.
 - **Single-binary static builds**: Semi-static on macOS (system libs only) and fully static ELF on Linux via Alpine `musl` (`make docker-musl`).

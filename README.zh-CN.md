@@ -6,9 +6,9 @@
 
 ## 核心特性
 
-- **小白友好的极简多 Server YAML**：连接超时、512 KiB 滑动缓冲、`TCP_NODELAY`、SSH Keepalive、自动建目录与 POSIX 权限/`mtime` 保留等工程参数全部内置为默认值，配置里只需写 `servers` 和 `tasks`。
+- **小白友好的极简多 Server YAML**：连接超时、最高 4 MiB 自适应滑动缓冲、`TCP_NODELAY`、SSH Keepalive、自动建目录与 POSIX 权限/`mtime` 保留等工程参数全部内置为默认值，配置里只需写 `servers` 和 `tasks`。
 - **自动识别单文件与目录递归同步**：自动判断源路径是文件还是目录，支持 glob `include`/`exclude` 过滤（`*`、`?`、`**`）、目录子树剪枝、空目录同步、远端 `mkdir -p` 缓存与软链环检测。
-- **高吞吐与高可靠传输引擎**：非阻塞 POSIX Socket + 512 KiB 滑动窗口 I/O（`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`），支持 `.ysftp.part` 原子写、冲突策略（`overwrite` / `skip` / `resume` / `newer`）、流式 SHA-256 校验、TTY 实时进度条与 `Ctrl+C` 优雅退出。
+- **高吞吐与高可靠传输引擎**：非阻塞 POSIX Socket + 最高 4 MiB 自适应滑动窗口 I/O（`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`），支持 `.ysftp.part` 原子写、冲突策略（`overwrite` / `skip` / `resume` / `newer`）、流式 SHA-256 校验、TTY 实时进度条与 `Ctrl+C` 优雅退出。
 - **多线程并发调度与指数退避重试**：受全局 `--concurrency` 和单服 `max_connections` 双重限流，Worker 复用 SSH/SFTP 会话；网络抖动/超时自动按 1s → 2s → 4s 指数退避重连重试，认证/权限/不存在等错误快速失败不空转。
 - **多机广播与统一日志系统**：支持单机（`server: web1`）、列表（`servers: [web1, web2]`）与全量（`servers: all`）广播，支持 `{server}`、`{host}`、`{basename}` 占位符，以及 `--log_level` / `--log_file` 统一结构化日志。
 - **单文件静态构建**：macOS 仅依赖系统自带库，Linux 可通过 Alpine `musl` Docker 一键编出零动态库依赖的纯静态 ELF 单文件（`make docker-musl`）。

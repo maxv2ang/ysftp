@@ -309,6 +309,20 @@ absl::StatusOr<SshSession> SshSession::Connect(const ServerConfig& server,
     libssh2_session_set_blocking(raw_session, 0);
     (void)libssh2_session_flag(raw_session, LIBSSH2_FLAG_SIGPIPE, 1);
     (void)libssh2_session_flag(raw_session, LIBSSH2_FLAG_COMPRESS, server.compression ? 1 : 0);
+
+    // Prefer hardware-accelerated AEAD ciphers (AES-NI / ARMv8 Crypto via LibreSSL) over
+    // libssh2's software ChaCha20 implementation, while keeping full legacy fallbacks.
+    constexpr const char* kPreferredCiphers =
+        "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,"
+        "aes128-ctr,aes256-ctr,aes192-ctr,aes128-cbc,aes256-cbc";
+    const int cs_rc =
+        libssh2_session_method_pref(raw_session, LIBSSH2_METHOD_CRYPT_CS, kPreferredCiphers);
+    const int sc_rc =
+        libssh2_session_method_pref(raw_session, LIBSSH2_METHOD_CRYPT_SC, kPreferredCiphers);
+    if (cs_rc != 0 || sc_rc != 0) {
+        YSFTP_LOG_DEBUG << "Could not apply preferred SSH cipher list; using libssh2 defaults";
+    }
+
     if (server.keepalive_interval_sec > 0) {
         libssh2_keepalive_config(raw_session, /*want_reply=*/1,
                                  static_cast<unsigned int>(server.keepalive_interval_sec));
@@ -331,6 +345,12 @@ absl::StatusOr<SshSession> SshSession::Connect(const ServerConfig& server,
         return Libssh2SessionError(
             ssh.raw(), absl::StrCat("SSH handshake failed for ", server.host, ":", server.port));
     }
+
+    const char* crypt_cs = libssh2_session_methods(ssh.raw(), LIBSSH2_METHOD_CRYPT_CS);
+    const char* crypt_sc = libssh2_session_methods(ssh.raw(), LIBSSH2_METHOD_CRYPT_SC);
+    YSFTP_LOG_DEBUG << "Negotiated SSH ciphers for " << server.name
+                    << ": cs=" << (crypt_cs != nullptr ? crypt_cs : "<unknown>")
+                    << ", sc=" << (crypt_sc != nullptr ? crypt_sc : "<unknown>");
 
     absl::Status hostkey_status = VerifyHostKey(ssh, server);
     if (!hostkey_status.ok()) {
