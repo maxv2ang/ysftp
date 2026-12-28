@@ -12,6 +12,8 @@ tests
 scripts
 configs
 README*.md
+CONTRIBUTING.md
+SECURITY.md
 Makefile
 LICENSE
 .DS_Store

@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a crash, transfer failure, or unexpected behavior in ysftp
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue!
+        **Security reminder:** Never paste real passwords, passphrases, or private keys into public issues. Replace sensitive values with placeholders before submitting.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ysftp version
+      description: Output of `ysftp --show_version` (or commit SHA if built from source).
+      placeholder: "ysftp 0.1.0 (libssh2 1.11.1, LibreSSL 4.4.1, ...)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System & Architecture
+      options:
+        - Linux x86_64 (static musl)
+        - Linux arm64 / aarch64 (static musl)
+        - Linux (built from source)
+        - macOS Apple Silicon (arm64)
+        - macOS Intel (x86_64)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Minimal YAML configuration (redacted)
+      description: Provide the smallest YAML config that reproduces the issue. Remove all passwords, passphrases, and private hosts.
+      render: yaml
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact command line and steps needed to reproduce the issue.
+      placeholder: |
+        1. Run `ysftp --config=repro.yaml --log_level=debug`
+        2. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant debug logs
+      description: Output with `--log_level=debug` (redacted).
+      render: shell

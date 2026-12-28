@@ -1,0 +1,33 @@
+name: Feature Request
+description: Suggest a new capability, CLI flag, YAML option, or improvement for ysftp
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the workflow or problem that is currently difficult or impossible with ysftp.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision the CLI flag, YAML configuration, or behavior working.
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example YAML or CLI usage (optional)
+      description: Sketch how a user would configure or invoke this feature.
+      render: yaml
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Any workarounds or alternative designs you considered.

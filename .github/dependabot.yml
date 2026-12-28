@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Keep GitHub Actions workflow dependencies up to date weekly.
+  # Vendored C/C++ libraries under third_party/ are upgraded manually with full CI/musl verification.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
