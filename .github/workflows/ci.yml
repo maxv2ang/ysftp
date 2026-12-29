@@ -82,7 +82,9 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
       - name: Smoke test CLI binary
-        run: ./build/ysftp --show_version
+        run: |
+          ./build/ysftp --version
+          ./build/ysftp --help
 
   sanitizers:
     name: sanitizers
@@ -189,5 +191,5 @@ jobs:
           chmod +x ./dist/ysftp
           file ./dist/ysftp
           file ./dist/ysftp | grep -qi "statically linked"
-          docker run --rm -v "${PWD}/dist/ysftp:/usr/local/bin/ysftp:ro" ubuntu:22.04 ysftp --show_version
-          docker run --rm -v "${PWD}/dist/ysftp:/usr/local/bin/ysftp:ro" debian:12-slim ysftp --show_version
+          docker run --rm -v "${PWD}/dist/ysftp:/usr/local/bin/ysftp:ro" ubuntu:22.04 ysftp --version
+          docker run --rm -v "${PWD}/dist/ysftp:/usr/local/bin/ysftp:ro" debian:12-slim ysftp --version

@@ -21,7 +21,7 @@ body:
     id: version
     attributes:
       label: ysftp version
-      description: Output of `ysftp --show_version` (or commit SHA if built from source).
+      description: Output of `ysftp --version` (or commit SHA if built from source).
       placeholder: "ysftp 0.1.0 (libssh2 1.11.1, LibreSSL 4.4.1, ...)"
     validations:
       required: true

@@ -136,6 +136,7 @@ target_link_libraries(ysftp_core
     absl::cleanup
     absl::flags
     absl::flags_parse
+    absl::flags_usage
     absl::flat_hash_map
     absl::flat_hash_set
     absl::inlined_vector

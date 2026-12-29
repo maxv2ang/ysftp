@@ -20,7 +20,7 @@ If you discover a security vulnerability in `ysftp` (for example: host key verif
 Please include as much of the following as possible:
 
 - A clear description of the vulnerability and its potential impact
-- Affected version (`ysftp --show_version` or commit SHA) and platform
+- Affected version (`ysftp --version` or commit SHA) and platform
 - Minimal reproduction steps or proof-of-concept configuration
 - Any suggested fix or mitigation (optional)
 
