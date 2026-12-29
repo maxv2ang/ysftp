@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 
@@ -48,7 +49,14 @@ absl::Status SetLocalModTime(absl::string_view utf8_path, std::uint64_t mtime_se
 // Preserves POSIX permission bits (no-op on Windows).
 absl::Status SetLocalPermissions(absl::string_view utf8_path, std::uint32_t permissions);
 
-// Formats a non-zero errno message, falling back to "I/O error" when errno is 0 (e.g. fstream).
+// Formats a non-zero errno message in a thread-safe manner, falling back to "I/O error" when 0.
 std::string FormatErrno(int err_num);
+
+// Opens a local UTF-8 path via C stdio (_wfopen on Windows, fopen on POSIX).
+// Returns nullptr and preserves errno on failure.
+std::FILE* OpenLocalFile(absl::string_view utf8_path, const char* mode);
+
+// Reads an entire local UTF-8 regular file into memory, reporting open/directory/read errors.
+absl::StatusOr<std::string> ReadLocalFileToString(absl::string_view utf8_path);
 
 }  // namespace ysftp

@@ -124,11 +124,7 @@ bool IsDirectoryExcluded(absl::string_view rel_dir,
     if (exclude_patterns.empty()) {
         return false;
     }
-    if (!MatchesPathFilters(rel_dir, {}, exclude_patterns)) {
-        return true;
-    }
-    const std::string probe = absl::StrCat(rel_dir, "/_");
-    return !MatchesPathFilters(probe, {}, exclude_patterns);
+    return !MatchesPathFilters(rel_dir, {}, exclude_patterns);
 }
 
 }  // namespace ysftp

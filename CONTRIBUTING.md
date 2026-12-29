@@ -64,7 +64,7 @@ Replace `ASAN_UBSAN` with `TSAN` for ThreadSanitizer.
 - **Formatting**: 4-space indentation enforced by `.clang-format` via `make format`.
 - **Static analysis**: `.clang-tidy` checks must pass cleanly via `make tidy-check`.
 - **Error handling**: Use `absl::Status` / `absl::StatusOr<T>` across internal APIs (no exceptions across module boundaries).
-- **Logging**: Always use `YSFTP_LOG_{DEBUG,INFO,WARN,ERROR}` from `ysftp/util/logger.h` for runtime output (only CLI flag/version messages in `src/main.cpp` use `absl::PrintF` / `absl::FPrintF`); never write directly to `std::cout` / `std::cerr`.
+- **Logging**: Always use `YSFTP_LOG_{DEBUG,INFO,WARN,ERROR}` from `ysftp/util/logger.h` for runtime output (only CLI flag/help/version messages in `src/cli.cpp` and pre-logger startup errors in `src/main.cpp` use `absl::PrintF` / `absl::FPrintF`); never write directly to `std::cout` / `std::cerr`.
 - **Dependency layering**: Keep lower layers (`util/`, `config/`, `ssh/`) independent of higher layers (`transfer/`).
 - **Headers**: Include standard headers explicitly for Linux/musl GCC portability (do not rely on macOS libc++ transitive includes).
 

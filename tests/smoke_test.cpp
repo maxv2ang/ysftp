@@ -2,6 +2,7 @@
 #include <libssh2.h>
 #include <yaml-cpp/yaml.h>
 
+#include <mutex>
 #include <string>
 
 #include "absl/cleanup/cleanup.h"
@@ -42,8 +43,10 @@ TEST(SmokeTest, YamlCppParsesDocument) {
 }
 
 TEST(SmokeTest, Libssh2SupportsModernAlgorithmsAndZlib) {
-    ASSERT_EQ(libssh2_init(0), 0);
-    auto exit_guard = absl::MakeCleanup([] { libssh2_exit(); });
+    static std::once_flag init_once;
+    static int init_rc = -1;
+    std::call_once(init_once, [] { init_rc = libssh2_init(0); });
+    ASSERT_EQ(init_rc, 0);
 
     LIBSSH2_SESSION* session = libssh2_session_init();
     ASSERT_NE(session, nullptr);

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <string>
 
 namespace {
@@ -22,6 +23,20 @@ TEST(ProgressTest, FormatsProgressLineWithBarAndEta) {
     EXPECT_NE(line.find("512.00 KiB/1.00 MiB"), std::string::npos);
     EXPECT_NE(line.find("256.00 KiB/s"), std::string::npos);
     EXPECT_NE(line.find("ETA 00:02"), std::string::npos);
+
+    // Non-finite or huge rates must format cleanly without float-to-int UB.
+    const std::string nan_line =
+        ysftp::FormatProgressLine("nan", 100, 1000, std::numeric_limits<double>::quiet_NaN());
+    EXPECT_NE(nan_line.find("0 B/s"), std::string::npos);
+    EXPECT_NE(nan_line.find("ETA --:--"), std::string::npos);
+
+    const std::string inf_line =
+        ysftp::FormatProgressLine("inf", 100, 1000, std::numeric_limits<double>::infinity());
+    EXPECT_NE(inf_line.find("0 B/s"), std::string::npos);
+    EXPECT_NE(inf_line.find("ETA --:--"), std::string::npos);
+
+    const std::string huge_line = ysftp::FormatProgressLine("huge", 100, 1000, 1e30);
+    EXPECT_NE(huge_line.find("/s"), std::string::npos);
 }
 
 TEST(ProgressTest, DisabledReporterIsNoOp) {

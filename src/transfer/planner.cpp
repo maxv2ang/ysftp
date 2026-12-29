@@ -29,7 +29,7 @@ const LocalWalkResult& GetOrWalkLocalDir(WalkCache* cache, const TaskConfig* tas
         walk_opts.include = task->include;
         walk_opts.exclude = task->exclude;
         walk_opts.cancel = cancel;
-        it->second = WalkLocalDirectory(expanded_src, walk_opts);
+        it->second = WalkLocalDirectory(PathFromUtf8(expanded_src), walk_opts);
     }
     return it->second;
 }
@@ -58,7 +58,9 @@ std::vector<PlannedTask> TransferPlanner::BuildPlan(const AppConfig& config,
             const ServerConfig& server = it->second;
             const std::string expanded_from =
                 ExpandPathTemplate(task.from, server.name, server.host, /*basename=*/"");
-            const absl::string_view src_base = RemoteBasename(expanded_from);
+            const absl::string_view src_base = task.action == TransferAction::kUpload
+                                                   ? LocalBasename(expanded_from)
+                                                   : RemoteBasename(expanded_from);
             const std::string expanded_to =
                 ExpandPathTemplate(task.to, server.name, server.host, src_base);
             plan.push_back(PlannedTask{&task, &server, expanded_from, expanded_to});
@@ -156,6 +158,8 @@ JobBuildResult TransferPlanner::ExpandToJobs(const std::vector<PlannedTask>& pla
                     // upload skip its destination probe Stat under on_exists=overwrite.
                     TransferOptions file_opts = base_opts;
                     file_opts.remote_is_exact_file = true;
+                    file_opts.include.clear();
+                    file_opts.exclude.clear();
                     for (const LocalWalkEntry& entry : walk.entries) {
                         const std::string dst_remote = JoinRemotePath(remote_root, entry.rel_posix);
                         if (entry.is_empty_dir) {

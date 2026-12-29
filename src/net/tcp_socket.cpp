@@ -24,6 +24,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -70,6 +71,10 @@ bool IsInterruptedError(int err) {
     return err == WSAEINTR;
 }
 
+void ShutdownSocketHandle(SocketHandle fd) {
+    (void)::shutdown(fd, SD_BOTH);
+}
+
 void CloseSocketHandle(SocketHandle fd) {
     ::closesocket(fd);
 }
@@ -101,7 +106,7 @@ int LastSocketError() {
 }
 
 std::string FormatSocketError(int err) {
-    return std::strerror(err);
+    return FormatErrno(err);
 }
 
 std::string FormatGaiError(int gai_rc) {
@@ -109,11 +114,15 @@ std::string FormatGaiError(int gai_rc) {
 }
 
 bool IsConnectInProgress(int err) {
-    return err == EINPROGRESS;
+    return err == EINPROGRESS || err == EINTR;
 }
 
 bool IsInterruptedError(int err) {
     return err == EINTR;
+}
+
+void ShutdownSocketHandle(SocketHandle fd) {
+    (void)::shutdown(fd, SHUT_RDWR);
 }
 
 void CloseSocketHandle(SocketHandle fd) {
@@ -123,10 +132,10 @@ void CloseSocketHandle(SocketHandle fd) {
 absl::Status SetNonBlocking(SocketHandle fd) {
     const int flags = ::fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
-        return absl::InternalError(absl::StrCat("fcntl(F_GETFL) failed: ", std::strerror(errno)));
+        return absl::InternalError(absl::StrCat("fcntl(F_GETFL) failed: ", FormatErrno(errno)));
     }
     if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        return absl::InternalError(absl::StrCat("fcntl(F_SETFL) failed: ", std::strerror(errno)));
+        return absl::InternalError(absl::StrCat("fcntl(F_SETFL) failed: ", FormatErrno(errno)));
     }
     const int fd_flags = ::fcntl(fd, F_GETFD, 0);
     if (fd_flags >= 0) {
@@ -181,6 +190,12 @@ TcpSocket& TcpSocket::operator=(TcpSocket&& other) noexcept {
         other.fd_ = kInvalidSocket;
     }
     return *this;
+}
+
+void TcpSocket::Shutdown() const {
+    if (fd_ != kInvalidSocket) {
+        ShutdownSocketHandle(fd_);
+    }
 }
 
 void TcpSocket::Close() {

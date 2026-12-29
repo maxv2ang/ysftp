@@ -1,6 +1,7 @@
 #include "ysftp/transfer/progress.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 #include "absl/strings/str_format.h"
@@ -16,7 +17,7 @@ constexpr absl::Duration kTtyRenderInterval = absl::Milliseconds(100);
 constexpr absl::Duration kNonTtyRenderInterval = absl::Seconds(5);
 
 std::string FormatEta(std::uint64_t remaining_bytes, double bytes_per_sec) {
-    if (bytes_per_sec <= 1.0) {
+    if (!std::isfinite(bytes_per_sec) || bytes_per_sec <= 1.0) {
         return "--:--";
     }
     const auto eta_sec = static_cast<std::uint64_t>(
@@ -47,8 +48,13 @@ std::string FormatBytes(std::uint64_t bytes) {
 
 std::string FormatProgressLine(absl::string_view label, std::uint64_t transferred,
                                std::uint64_t total, double bytes_per_sec) {
-    const std::string rate_str = absl::StrFormat(
-        "%s/s", FormatBytes(static_cast<std::uint64_t>(std::max(0.0, bytes_per_sec))));
+    // Largest IEEE-754 double strictly below 2^64 to avoid UB in double -> uint64_t conversion.
+    constexpr double kMaxUint64AsDouble = 18446744073709549568.0;
+    const double safe_rate = (std::isfinite(bytes_per_sec) && bytes_per_sec > 0.0)
+                                 ? std::min(bytes_per_sec, kMaxUint64AsDouble)
+                                 : 0.0;
+    const std::string rate_str =
+        absl::StrFormat("%s/s", FormatBytes(static_cast<std::uint64_t>(safe_rate)));
     if (total == 0) {
         return absl::StrFormat("%s  %s  (%s)", label, FormatBytes(transferred), rate_str);
     }

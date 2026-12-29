@@ -294,7 +294,7 @@ absl::StatusOr<TaskConfig> ParseTask(std::size_t index, const YAML::Node& node,
         return absl::InvalidArgumentError(absl::StrCat(ctx, ": target servers list is empty"));
     }
 
-    absl::flat_hash_set<std::string> seen_servers;
+    absl::flat_hash_set<absl::string_view> seen_servers;
     for (const std::string& server_name : task.servers) {
         if (app.servers.find(server_name) == app.servers.end()) {
             return absl::InvalidArgumentError(
@@ -424,23 +424,22 @@ absl::StatusOr<AppConfig> ParseConfigFromString(absl::string_view yaml_content) 
 
 absl::StatusOr<AppConfig> LoadConfigFromFile(absl::string_view path) {
     const std::string expanded = ExpandLocalTilde(path);
-    std::ifstream file(PathFromUtf8(expanded), std::ios::binary);
-    if (!file.is_open()) {
-        return absl::NotFoundError(absl::StrCat("Cannot open config file: ", expanded));
+    auto content = ReadLocalFileToString(expanded);
+    if (!content.ok()) {
+        return content.status();
     }
-    std::ostringstream buffer;
-    buffer << file.rdbuf();
-    if (file.bad()) {
-        return absl::InternalError(absl::StrCat("Failed reading config file: ", expanded));
-    }
-    return ParseConfigFromString(buffer.str());
+    return ParseConfigFromString(*content);
 }
 
 std::string RedactedConfigSummary(const AppConfig& config) {
     std::string out = absl::StrFormat("Config: %zu server(s), %zu task(s)\n", config.servers.size(),
                                       config.tasks.size());
     for (const std::string& name : config.server_order) {
-        const ServerConfig& s = config.servers.at(name);
+        const auto it = config.servers.find(name);
+        if (it == config.servers.end()) {
+            continue;
+        }
+        const ServerConfig& s = it->second;
         std::vector<std::string> auth_modes;
         if (s.private_key.has_value()) {
             auth_modes.push_back(absl::StrCat("key(", *s.private_key,

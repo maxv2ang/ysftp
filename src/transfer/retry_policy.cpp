@@ -18,6 +18,11 @@ bool IsRetryableError(const absl::Status& status) {
     }
 }
 
+bool IsTransportBroken(const absl::Status& status) {
+    return absl::IsUnavailable(status) || absl::IsDeadlineExceeded(status) ||
+           absl::IsCancelled(status);
+}
+
 absl::Duration ComputeRetryBackoff(int attempt, absl::Duration initial_backoff) {
     if (initial_backoff <= absl::ZeroDuration()) {
         return absl::ZeroDuration();

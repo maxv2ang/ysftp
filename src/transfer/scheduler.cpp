@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -181,6 +182,25 @@ public:
         }
     }
 
+    void RecordException(const std::exception_ptr& ex) {
+        absl::MutexLock lock(mu_);
+        if (!first_exception_) {
+            first_exception_ = ex;
+        }
+        stop_requested_ = true;
+    }
+
+    void RethrowIfException() {
+        std::exception_ptr ex;
+        {
+            absl::MutexLock lock(mu_);
+            ex = first_exception_;
+        }
+        if (ex) {
+            std::rethrow_exception(ex);
+        }
+    }
+
     std::vector<JobOutcome> TakeOutcomes() {
         absl::MutexLock lock(mu_);
         return std::move(outcomes_);
@@ -236,6 +256,7 @@ private:
     std::size_t remaining_jobs_ ABSL_GUARDED_BY(mu_) = 0;
     std::size_t round_robin_cursor_ ABSL_GUARDED_BY(mu_) = 0;
     bool stop_requested_ ABSL_GUARDED_BY(mu_) = false;
+    std::exception_ptr first_exception_ ABSL_GUARDED_BY(mu_);
     std::vector<JobOutcome> outcomes_ ABSL_GUARDED_BY(mu_);
 };
 
@@ -455,12 +476,17 @@ std::vector<JobOutcome> RunScheduledJobs(const std::vector<ScheduledJob>& jobs,
         for (int i = 0; i < worker_count; ++i) {
             workers.emplace_back([&jobs, &dispatcher, &session_factory, &retry_policy,
                                   cancel = options.cancel, &on_complete] {
-                RunWorkerLoop(jobs, &dispatcher, session_factory, retry_policy, cancel,
-                              on_complete);
+                try {
+                    RunWorkerLoop(jobs, &dispatcher, session_factory, retry_policy, cancel,
+                                  on_complete);
+                } catch (...) {
+                    dispatcher.RecordException(std::current_exception());
+                }
             });
         }
     }
 
+    dispatcher.RethrowIfException();
     return dispatcher.TakeOutcomes();
 }
 

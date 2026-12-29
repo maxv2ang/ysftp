@@ -19,11 +19,7 @@ bool IsPathSep(char c) {
     return c == '/' || c == '\\';
 }
 
-bool IsSafeFilename(absl::string_view name) {
-    return !name.empty() && name != "/" && name != "\\" && name != "." && name != ".." &&
-           !absl::StrContains(name, '/') && !absl::StrContains(name, '\\') &&
-           !(name.size() == 2 && name[1] == ':');
-}
+}  // namespace
 
 absl::string_view LocalBasename(absl::string_view path) {
     while (path.size() > 1 && IsPathSep(path.back())) {
@@ -40,8 +36,6 @@ absl::string_view LocalBasename(absl::string_view path) {
     const std::size_t pos = path.find_last_of("/\\");
     return pos == absl::string_view::npos ? path : path.substr(pos + 1);
 }
-
-}  // namespace
 
 std::string ExpandLocalTilde(absl::string_view path) {
     if (path.empty() || path[0] != '~') {
@@ -80,7 +74,7 @@ std::string InferLocalDirFallbackName(absl::string_view expanded_local) {
             name = PathToUtf8(canon.filename());
         }
     }
-    if (!IsSafeFilename(name)) {
+    if (!IsSafePathComponent(name)) {
         return "";
     }
     return name;
@@ -158,17 +152,28 @@ absl::string_view RemoteDirname(absl::string_view path) {
     return path.substr(0, pos);
 }
 
+bool IsSafePathComponent(absl::string_view name) {
+    return !name.empty() && name != "." && name != ".." && !absl::StrContains(name, '/') &&
+           !absl::StrContains(name, '\\') && !absl::StrContains(name, '\0') &&
+           !(name.size() >= 2 && name[1] == ':');
+}
+
 bool HasPathTraversal(absl::string_view relative_path) {
     if (relative_path.empty()) {
         return false;
     }
-    if (relative_path.front() == '/') {
+    if (relative_path.front() == '/' || relative_path.front() == '\\' ||
+        absl::StrContains(relative_path, '\\') || absl::StrContains(relative_path, '\0') ||
+        (relative_path.size() >= 2 && relative_path[1] == ':')) {
         return true;
     }
     int depth = 0;
     for (absl::string_view seg : absl::StrSplit(relative_path, '/', absl::SkipEmpty())) {
         if (seg == ".") {
             continue;
+        }
+        if (seg.size() >= 2 && seg[1] == ':') {
+            return true;
         }
         if (seg == "..") {
             --depth;
@@ -193,7 +198,7 @@ absl::StatusOr<std::string> ResolveUploadRemotePath(absl::string_view local_src,
                                                     absl::string_view remote_home,
                                                     DestinationKind dst_kind) {
     const absl::string_view filename = LocalBasename(local_src);
-    if (!IsSafeFilename(filename)) {
+    if (!IsSafePathComponent(filename)) {
         return absl::InvalidArgumentError(
             absl::StrCat("Invalid local source filename in path: ", local_src));
     }
@@ -223,7 +228,7 @@ absl::StatusOr<std::string> ResolveDownloadLocalPath(absl::string_view remote_sr
                                                      absl::string_view local_dst,
                                                      DestinationKind dst_kind) {
     const absl::string_view filename = RemoteBasename(remote_src);
-    if (!IsSafeFilename(filename)) {
+    if (!IsSafePathComponent(filename)) {
         return absl::InvalidArgumentError(
             absl::StrCat("Invalid remote source filename in path: ", remote_src));
     }

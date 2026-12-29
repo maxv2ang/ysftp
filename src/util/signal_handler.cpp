@@ -11,6 +11,9 @@
 
 #include <atomic>
 #include <cerrno>
+#include <utility>
+
+#include "absl/cleanup/cleanup.h"
 #endif
 
 namespace ysftp {
@@ -75,15 +78,20 @@ void SignalInterruptWatcher::Stop() {
 
 namespace {
 
+static_assert(std::atomic<int>::is_always_lock_free,
+              "g_signal_pipe_write_fd must be lock-free for async-signal-safety");
+
 std::atomic<int> g_signal_pipe_write_fd{-1};
 
 void HandleTerminationSignal(int sig) {
+    const int saved_errno = errno;
     const int fd = g_signal_pipe_write_fd.load(std::memory_order_relaxed);
     if (fd >= 0) {
         const auto byte = static_cast<unsigned char>(sig);
         const ssize_t ignored = ::write(fd, &byte, 1);
         (void)ignored;
     }
+    errno = saved_errno;
 }
 
 void SetCloexecAndNonblock(int fd, bool nonblock) {
@@ -108,6 +116,8 @@ SignalInterruptWatcher::SignalInterruptWatcher() {
     }
     read_fd_ = fds[0];
     write_fd_ = fds[1];
+    absl::Cleanup rollback = [this] { Stop(); };
+
     SetCloexecAndNonblock(read_fd_, /*nonblock=*/false);
     SetCloexecAndNonblock(write_fd_, /*nonblock=*/true);
 
@@ -134,6 +144,7 @@ SignalInterruptWatcher::SignalInterruptWatcher() {
             break;
         }
     });
+    std::move(rollback).Cancel();
 }
 
 SignalInterruptWatcher::~SignalInterruptWatcher() {

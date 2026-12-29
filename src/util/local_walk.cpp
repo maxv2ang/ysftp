@@ -52,11 +52,16 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
         const PendingLocalDir current = std::move(queue.front());
         queue.pop_front();
 
+        struct DirItem {
+            std::filesystem::directory_entry entry;
+            std::string name;
+        };
+
         std::error_code ec;
-        std::vector<std::filesystem::directory_entry> entries;
+        std::vector<DirItem> items;
         for (std::filesystem::directory_iterator it(current.local_dir, ec), end; !ec && it != end;
              it.increment(ec)) {
-            entries.push_back(*it);
+            items.push_back(DirItem{*it, PathToUtf8(it->path().filename())});
         }
         if (ec) {
             result.errors.push_back(LocalWalkError{
@@ -66,19 +71,17 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
             continue;
         }
 
-        std::sort(entries.begin(), entries.end(),
-                  [](const std::filesystem::directory_entry& a,
-                     const std::filesystem::directory_entry& b) {
-                      return PathToUtf8(a.path().filename()) < PathToUtf8(b.path().filename());
-                  });
+        std::sort(items.begin(), items.end(),
+                  [](const DirItem& a, const DirItem& b) { return a.name < b.name; });
 
         bool has_children = false;
-        for (const auto& entry : entries) {
+        for (const DirItem& item : items) {
             if (options.cancel != nullptr && options.cancel->HasBeenNotified()) {
                 result.cancelled = true;
                 return result;
             }
 
+            const std::filesystem::directory_entry& entry = item.entry;
             std::error_code st_ec;
             const std::filesystem::file_status sym_st = entry.symlink_status(st_ec);
             if (st_ec) {
@@ -91,9 +94,9 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
                 continue;
             }
 
-            const std::string name = PathToUtf8(entry.path().filename());
-            const std::string rel =
-                current.rel_posix.empty() ? name : absl::StrCat(current.rel_posix, "/", name);
+            const std::string rel = current.rel_posix.empty()
+                                        ? item.name
+                                        : absl::StrCat(current.rel_posix, "/", item.name);
 
             const std::filesystem::file_status st =
                 options.follow_symlinks ? entry.status(st_ec) : sym_st;

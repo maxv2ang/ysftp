@@ -2,11 +2,12 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <string>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -84,33 +85,53 @@ absl::StatusOr<std::string> Sha256Hasher::FinalizeHex() {
 }
 
 absl::StatusOr<std::string> ComputeFileSha256(absl::string_view path) {
-    const std::string path_str(path);
     errno = 0;
-    std::ifstream in(PathFromUtf8(path), std::ios::binary);
-    if (!in.is_open()) {
-        return absl::NotFoundError(
-            absl::StrCat("Cannot open file for SHA-256 ", path_str, ": ", FormatErrno(errno)));
+    std::FILE* fp = OpenLocalFile(path, "rb");
+    if (fp == nullptr) {
+        const int err = errno;
+        if (err == EACCES || err == EPERM) {
+            return absl::PermissionDeniedError(
+                absl::StrCat("Cannot open file for SHA-256 ", path, ": ", FormatErrno(err)));
+        }
+        if (err == EISDIR) {
+            return absl::InvalidArgumentError(
+                absl::StrCat("Cannot compute SHA-256 of directory: ", path));
+        }
+        if (err == ENOENT || err == ENOTDIR) {
+            return absl::NotFoundError(
+                absl::StrCat("Cannot open file for SHA-256 ", path, ": ", FormatErrno(err)));
+        }
+        return absl::InternalError(
+            absl::StrCat("Cannot open file for SHA-256 ", path, ": ", FormatErrno(err)));
     }
+    absl::Cleanup close_fp = [fp] { (void)std::fclose(fp); };
 
     auto hasher = Sha256Hasher::Create();
     if (!hasher.ok()) {
         return hasher.status();
     }
 
-    std::vector<char> buf(std::size_t{64} * 1024);
+    constexpr std::size_t kChunkSize = std::size_t{64} * 1024;
+    std::vector<char> buf(kChunkSize);
     for (;;) {
-        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        const std::size_t n = static_cast<std::size_t>(in.gcount());
+        errno = 0;
+        const std::size_t n = std::fread(buf.data(), 1, kChunkSize, fp);
         if (n > 0) {
             absl::Status st = hasher->Update(absl::string_view(buf.data(), n));
             if (!st.ok()) {
                 return st;
             }
         }
-        if (in.bad()) {
-            return absl::InternalError(absl::StrCat("Error reading file ", path_str));
-        }
-        if (in.eof()) {
+        if (n < kChunkSize) {
+            if (std::ferror(fp) != 0) {
+                const int err = errno;
+                if (err == EISDIR) {
+                    return absl::InvalidArgumentError(
+                        absl::StrCat("Cannot compute SHA-256 of directory: ", path));
+                }
+                return absl::InternalError(
+                    absl::StrCat("Error reading file ", path, ": ", FormatErrno(err)));
+            }
             break;
         }
     }

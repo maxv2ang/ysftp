@@ -54,6 +54,11 @@ TEST(GlobTest, PrunesExcludedDirectories) {
     EXPECT_TRUE(ysftp::IsDirectoryExcluded("node_modules", excludes));
     EXPECT_FALSE(ysftp::IsDirectoryExcluded("src", excludes));
     EXPECT_FALSE(ysftp::IsDirectoryExcluded("src/config", excludes));
+
+    // File-only patterns like "_*", "?", or "dir/*" must never prune unrelated directories.
+    EXPECT_FALSE(ysftp::IsDirectoryExcluded("src", {"_*"}));
+    EXPECT_FALSE(ysftp::IsDirectoryExcluded("src", {"?"}));
+    EXPECT_FALSE(ysftp::IsDirectoryExcluded("dir", {"dir/*"}));
 }
 
 }  // namespace
