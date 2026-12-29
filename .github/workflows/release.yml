@@ -71,12 +71,15 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
             -DYSFTP_BUILD_TESTS=OFF \
             -DYSFTP_WARNINGS_AS_ERRORS=ON
           cmake --build build --target ysftp
           strip build/ysftp
+          codesign --force --sign - build/ysftp
           mkdir -p dist
           cp build/ysftp dist/ysftp-macos-arm64
+          ./dist/ysftp-macos-arm64 --version
 
       - uses: actions/upload-artifact@v7
         with:
