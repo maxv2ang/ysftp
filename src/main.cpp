@@ -10,7 +10,11 @@
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
 #include "absl/flags/usage.h"
+#include "absl/flags/usage_config.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "ysftp/config/config.h"
 #include "ysftp/config/defaults.h"
@@ -32,7 +36,6 @@ ABSL_FLAG(bool, no_progress, false, "Disable live transfer progress display.");
 ABSL_FLAG(bool, sha256, false, "Compute and display streaming SHA-256 digest for full transfers.");
 ABSL_FLAG(std::string, log_level, "info", "Log verbosity level: debug, info, warn, or error.");
 ABSL_FLAG(std::string, log_file, "", "Optional path to append formatted log entries.");
-ABSL_FLAG(bool, show_version, false, "Print version and dependency banner.");
 
 namespace {
 
@@ -42,6 +45,75 @@ constexpr int kExitConnectAuthError = 2;
 constexpr int kExitTransferError = 3;
 constexpr int kExitInterrupted = 130;
 
+enum class EarlyCliAction {
+    kNone,
+    kHelp,
+    kVersion,
+};
+
+bool FlagExpectsValue(absl::string_view arg) {
+    if (absl::StartsWith(arg, "--")) {
+        arg.remove_prefix(2);
+    } else if (absl::StartsWith(arg, "-")) {
+        arg.remove_prefix(1);
+    } else {
+        return false;
+    }
+    return arg == "config" || arg == "task" || arg == "server" || arg == "concurrency" ||
+           arg == "log_level" || arg == "log-level" || arg == "log_file" || arg == "log-file" ||
+           arg == "flagfile" || arg == "fromenv" || arg == "tryfromenv" || arg == "undefok";
+}
+
+EarlyCliAction DetectEarlyCliAction(int argc, char* argv[]) {
+    bool skip_next_value = false;
+    for (int i = 1; i < argc; ++i) {
+        const absl::string_view arg(argv[i]);
+        if (skip_next_value) {
+            skip_next_value = false;
+            continue;
+        }
+        if (arg == "--") {
+            break;
+        }
+        if (arg == "-h" || arg == "--help" || arg == "-help") {
+            return EarlyCliAction::kHelp;
+        }
+        if (arg == "-v" || arg == "--version" || arg == "-version") {
+            return EarlyCliAction::kVersion;
+        }
+        if (FlagExpectsValue(arg)) {
+            skip_next_value = true;
+        }
+    }
+    return EarlyCliAction::kNone;
+}
+
+void PrintHelp(std::FILE* out, absl::string_view banner) {
+    absl::FPrintF(
+        out,
+        "%s\n\n"
+        "Usage:\n"
+        "  ysftp --config=<path> [options]\n\n"
+        "Required:\n"
+        "  --config=<path>         Path to YAML configuration file\n\n"
+        "Options:\n"
+        "  --task=<name>           Run only the task with this name\n"
+        "  --server=<name>         Run only tasks targeting this server\n"
+        "  --dry_run               Preview planned transfers without connecting\n"
+        "  --concurrency=<N>       Maximum concurrent transfers (default: %d)\n"
+        "  --no_progress           Disable live transfer progress display\n"
+        "  --sha256                Compute streaming SHA-256 digest for full transfers\n"
+        "  --log_level=<level>     Log verbosity: debug, info, warn, error (default: info)\n"
+        "  --log_file=<path>       Append formatted log entries to file\n"
+        "  -h, --help              Show this help message and exit\n"
+        "  -v, --version           Show version information and exit\n\n"
+        "Examples:\n"
+        "  ysftp --config=deploy.yaml\n"
+        "  ysftp --config=deploy.yaml --dry_run\n"
+        "  ysftp --config=deploy.yaml --server=web1 --concurrency=4\n",
+        banner, ysftp::defaults::kConcurrency);
+}
+
 struct ServerSummary {
     int succeeded = 0;
     int skipped = 0;
@@ -50,10 +122,11 @@ struct ServerSummary {
     absl::Duration elapsed = absl::ZeroDuration();
 };
 
-absl::StatusOr<ysftp::ScopedLogger> InitCliLogger(bool dry_run) {
+absl::StatusOr<ysftp::ScopedLogger> InitCliLogger(bool dry_run, absl::string_view banner) {
     auto parsed_level = ysftp::ParseLogLevel(absl::GetFlag(FLAGS_log_level));
     if (!parsed_level.ok()) {
-        absl::FPrintF(stderr, "Error: %s\n", parsed_level.status().message());
+        absl::FPrintF(stderr, "Error: %s\n\n", parsed_level.status().message());
+        PrintHelp(stderr, banner);
         return parsed_level.status();
     }
 
@@ -200,36 +273,60 @@ int RunMain(int argc, char* argv[]) {
     std::signal(SIGPIPE, SIG_IGN);
 
     const std::string banner = ysftp::BuildVersionBanner();
-    absl::SetProgramUsageMessage(banner);
-    const std::vector<char*> positional_args = absl::ParseCommandLine(argc, argv);
+    switch (DetectEarlyCliAction(argc, argv)) {
+        case EarlyCliAction::kHelp:
+            PrintHelp(stdout, banner);
+            return kExitOk;
+        case EarlyCliAction::kVersion:
+            absl::PrintF("%s\n", banner);
+            return kExitOk;
+        case EarlyCliAction::kNone:
+            break;
+    }
 
-    if (positional_args.size() > 1) {
-        absl::FPrintF(stderr,
-                      "Error: Unexpected positional argument '%s'. Use --config=<path> to specify "
-                      "the YAML config file.\n",
-                      positional_args[1]);
+    absl::FlagsUsageConfig usage_config;
+    usage_config.contains_help_flags = [](absl::string_view filename) {
+        return absl::EndsWith(filename, "main.cpp");
+    };
+    usage_config.contains_helpshort_flags = usage_config.contains_help_flags;
+    usage_config.version_string = [] { return absl::StrCat(ysftp::BuildVersionBanner(), "\n"); };
+    absl::SetFlagsUsageConfig(usage_config);
+    absl::SetProgramUsageMessage(banner);
+    std::vector<char*> positional_args;
+    std::vector<absl::UnrecognizedFlag> unrecognized_flags;
+    absl::ParseAbseilFlagsOnly(argc, argv, positional_args, unrecognized_flags);
+
+    if (!unrecognized_flags.empty()) {
+        const std::string& unknown = unrecognized_flags.front().flag_name;
+        const absl::string_view prefix = unknown.size() == 1 ? "-" : "--";
+        absl::FPrintF(stderr, "Error: unknown option '%s%s'.\n\n", prefix, unknown);
+        PrintHelp(stderr, banner);
         return kExitConfigError;
     }
-    if (absl::GetFlag(FLAGS_show_version)) {
-        absl::PrintF("%s\n", banner);
-        return kExitOk;
+
+    if (positional_args.size() > 1) {
+        absl::FPrintF(stderr, "Error: unexpected positional argument '%s'.\n\n",
+                      positional_args[1]);
+        PrintHelp(stderr, banner);
+        return kExitConfigError;
     }
 
     const int concurrency = absl::GetFlag(FLAGS_concurrency);
     if (concurrency <= 0) {
-        absl::FPrintF(stderr, "Error: --concurrency must be a positive integer.\n");
+        absl::FPrintF(stderr, "Error: '--concurrency' must be a positive integer.\n\n");
+        PrintHelp(stderr, banner);
         return kExitConfigError;
     }
 
     const std::string config_path = absl::GetFlag(FLAGS_config);
     if (config_path.empty()) {
-        absl::FPrintF(stderr,
-                      "Error: --config=<path> is required. Run with --show_version or --help.\n");
+        absl::FPrintF(stderr, "Error: missing required option '--config'.\n\n");
+        PrintHelp(stderr, banner);
         return kExitConfigError;
     }
 
     const bool dry_run = absl::GetFlag(FLAGS_dry_run);
-    auto logger = InitCliLogger(dry_run);
+    auto logger = InitCliLogger(dry_run, banner);
     if (!logger.ok()) {
         return kExitConfigError;
     }

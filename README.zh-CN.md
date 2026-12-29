@@ -62,15 +62,16 @@ tasks:
 ./build/ysftp --config=configs/example.yaml --task=upload-release --server=web1 \
   --log_level=debug --log_file=./ysftp.log
 
-# 查看版本与内置依赖信息
-./build/ysftp --show_version
+# 查看帮助或版本与内置依赖信息
+./build/ysftp --help
+./build/ysftp --version
 ```
 
 ### 退出码说明
 
 | 退出码 | 含义 |
 | :---: | :--- |
-| `0` | 全部任务执行成功（或 `--dry_run` / `--show_version`） |
+| `0` | 全部任务执行成功（或 `--dry_run` / `--help` / `--version`） |
 | `1` | 命令行参数错误或 YAML 配置校验失败 |
 | `2` | 网络连接、主机密钥校验或身份认证失败 |
 | `3` | 部分或全部文件传输失败 |

@@ -62,15 +62,16 @@ Run `ysftp`:
 ./build/ysftp --config=configs/example.yaml --task=upload-release --server=web1 \
   --log_level=debug --log_file=./ysftp.log
 
-# Show version and linked library banner
-./build/ysftp --show_version
+# Show help or version banner
+./build/ysftp --help
+./build/ysftp --version
 ```
 
 ### Exit Codes
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | All transfers succeeded (or `--dry_run` / `--show_version`) |
+| `0` | All transfers succeeded (or `--dry_run` / `--help` / `--version`) |
 | `1` | Invalid CLI arguments or YAML configuration error |
 | `2` | Connection, host-key verification, or authentication failure |
 | `3` | One or more file transfers failed |
