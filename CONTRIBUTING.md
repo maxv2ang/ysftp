@@ -93,7 +93,7 @@ Examples:
    make format && make format-check && make build && make test && make tidy-check
    ```
 4. Open a pull request against `main` and fill out the PR template.
-5. Ensure all CI gates (`format-check`, `clang-tidy`, `build-and-test`, `sanitizers`, `e2e`, `musl-static`) are green.
+5. Ensure all CI gates (`format-check`, `clang-tidy`, `build-and-test (ubuntu)`, `build-and-test (windows)`, `sanitizers`, `e2e`, `musl-static`) are green.
 
 ## License
 
