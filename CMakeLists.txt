@@ -68,6 +68,9 @@ function(ysftp_apply_target_options target_name)
       /W4
       /external:anglebrackets
       /external:W0
+      # MSVC's back-end optimizer emits C4702 (unreachable code) inside Abseil template
+      # instantiations even when headers are marked /external:I + /external:W0.
+      /wd4702
       /utf-8
       /permissive-
       /Zc:__cplusplus

@@ -32,7 +32,7 @@ RUN cmake -S . -B build-musl -G Ninja \
     cmake --build build-musl --target ysftp -j"$(nproc)" && \
     strip build-musl/ysftp && \
     file build-musl/ysftp | grep -qi "statically linked" && \
-    ./build-musl/ysftp --show_version
+    ./build-musl/ysftp --version
 
 FROM scratch AS export
 COPY --from=builder /src/build-musl/ysftp /ysftp
