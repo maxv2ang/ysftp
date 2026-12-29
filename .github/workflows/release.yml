@@ -36,6 +36,8 @@ jobs:
 
       - name: Build static musl binary
         uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           file: docker/Dockerfile.musl
@@ -156,6 +158,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
+          pattern: ysftp-*
           path: release-assets
           merge-multiple: true
 

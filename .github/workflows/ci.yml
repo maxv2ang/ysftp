@@ -241,6 +241,8 @@ jobs:
 
       - name: Build full-static Linux/musl binary
         uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           file: docker/Dockerfile.musl
