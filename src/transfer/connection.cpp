@@ -1,68 +1,24 @@
 #include "ysftp/transfer/connection.h"
 
-#include <algorithm>
-#include <cerrno>
-#include <cstring>
-#include <deque>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
-#include "absl/types/span.h"
-#include "ysftp/transfer/conflict.h"
-#include "ysftp/transfer/file_transfer_template.h"
-#include "ysftp/util/glob.h"
+#include "file_transfers.h"
+#include "ysftp/transfer/remote_walk.h"
+#include "ysftp/transfer/retry_policy.h"
 #include "ysftp/util/local_walk.h"
-#include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
 #include "ysftp/util/platform.h"
 
 namespace ysftp {
 
 namespace {
-
-constexpr std::size_t kMinIoBufferBytes = std::size_t{64} * 1024;
-constexpr std::size_t kMaxDownloadReadBytes = std::size_t{512} * 1024;
-constexpr std::size_t kMinDownloadReadBytes = std::size_t{32} * 1024;
-
-// Lazily grows a connection's reusable I/O buffer up to max_bytes without shrinking,
-// avoiding 4 MiB upfront allocations on connections that only transfer small files.
-void EnsureIoBufferCapacity(std::vector<char>* buf, std::uint64_t expected_bytes,
-                            std::size_t max_bytes) {
-    const std::size_t desired =
-        expected_bytes >= max_bytes
-            ? max_bytes
-            : std::max(kMinIoBufferBytes, static_cast<std::size_t>(expected_bytes));
-    if (buf->size() < desired) {
-        buf->resize(desired);
-    }
-}
-
-void ApplyLocalModTime(const std::string& path, std::uint64_t mtime) {
-    absl::Status st = SetLocalModTime(path, mtime);
-    if (!st.ok()) {
-        YSFTP_LOG_DEBUG << "Failed to preserve mtime on " << path << ": " << st.message();
-    }
-}
-
-void ApplyLocalPermissions(const std::string& path, std::uint32_t permissions) {
-    absl::Status st = SetLocalPermissions(path, permissions);
-    if (!st.ok()) {
-        YSFTP_LOG_DEBUG << "Failed to preserve permissions on " << path << ": " << st.message();
-    }
-}
-
-bool IsTransportBroken(const absl::Status& status) {
-    return absl::IsUnavailable(status) || absl::IsDeadlineExceeded(status) ||
-           absl::IsCancelled(status);
-}
 
 TransferResult MakeErrorResult(absl::string_view server_name, TransferAction action,
                                std::string local_path, std::string remote_path, absl::Status status,
@@ -90,662 +46,6 @@ absl::StatusOr<std::filesystem::path> ResolveDownloadLocalRoot(absl::string_view
     return std::filesystem::path(".") / PathFromUtf8(base);
 }
 
-enum class RemoteEntryKind {
-    kSkip,
-    kDirectory,
-    kRegularFile,
-    kError,
-};
-
-struct ResolvedRemoteEntry {
-    RemoteEntryKind kind = RemoteEntryKind::kSkip;
-    std::string rel_posix;
-    std::string child_remote;
-    FileAttributes attrs;
-    absl::Status error;
-};
-
-ResolvedRemoteEntry ResolveRemoteDirEntry(SftpClient& sftp, absl::string_view parent_remote,
-                                          absl::string_view parent_rel, const DirEntry& entry,
-                                          const TransferOptions& options,
-                                          absl::flat_hash_set<std::string>* visited_remote_dirs) {
-    ResolvedRemoteEntry out;
-    if (entry.name.empty() || absl::StrContains(entry.name, '/')) {
-        out.kind = RemoteEntryKind::kError;
-        out.error = absl::PermissionDeniedError(
-            absl::StrCat("Rejected unsafe remote entry name: ", entry.name));
-        return out;
-    }
-
-    out.rel_posix = parent_rel.empty() ? entry.name : absl::StrCat(parent_rel, "/", entry.name);
-    if (HasPathTraversal(out.rel_posix)) {
-        out.kind = RemoteEntryKind::kError;
-        out.error = absl::PermissionDeniedError(
-            absl::StrCat("Rejected path traversal in remote entry: ", out.rel_posix));
-        return out;
-    }
-
-    out.child_remote = JoinRemotePath(parent_remote, entry.name);
-    FileAttributes attrs = entry.attrs;
-    if (attrs.is_symlink) {
-        if (!options.follow_symlinks) {
-            YSFTP_LOG_DEBUG << "Skipping remote symlink: " << out.child_remote;
-            return out;
-        }
-        auto target_st = sftp.Stat(out.child_remote);
-        if (!target_st.ok()) {
-            if (IsTransportBroken(target_st.status())) {
-                out.kind = RemoteEntryKind::kError;
-                out.error = target_st.status();
-                return out;
-            }
-            YSFTP_LOG_DEBUG << "Skipping broken/unreadable remote symlink " << out.child_remote
-                            << ": " << target_st.status();
-            return out;
-        }
-        attrs = *target_st;
-    }
-
-    if (attrs.is_dir) {
-        if (IsDirectoryExcluded(out.rel_posix, options.exclude)) {
-            return out;
-        }
-        if (options.follow_symlinks && visited_remote_dirs != nullptr) {
-            auto real = sftp.RealPath(out.child_remote);
-            if (!real.ok()) {
-                if (IsTransportBroken(real.status())) {
-                    out.kind = RemoteEntryKind::kError;
-                    out.error = real.status();
-                    return out;
-                }
-                YSFTP_LOG_DEBUG << "Skipping unresolved remote directory " << out.child_remote
-                                << ": " << real.status();
-                return out;
-            }
-            if (!visited_remote_dirs->insert(*real).second) {
-                YSFTP_LOG_DEBUG << "Skipping cyclic remote directory symlink: " << out.child_remote
-                                << " -> " << *real;
-                return out;
-            }
-        }
-        out.kind = RemoteEntryKind::kDirectory;
-        return out;
-    }
-
-    if (attrs.is_regular && MatchesPathFilters(out.rel_posix, options.include, options.exclude)) {
-        out.kind = RemoteEntryKind::kRegularFile;
-        out.attrs = attrs;
-    }
-    return out;
-}
-
-class UploadFileTransfer final : public FileTransferTemplate {
-public:
-    UploadFileTransfer(SftpConnection* conn, const std::unique_ptr<SshSession>* ssh_slot,
-                       const std::unique_ptr<SftpClient>* sftp_slot, const std::string* remote_home,
-                       const absl::Notification* cancel, std::vector<char>* io_buffer,
-                       absl::string_view local_path, absl::string_view remote_path,
-                       const TransferOptions& options)
-        : conn_(conn),
-          ssh_slot_(ssh_slot),
-          sftp_slot_(sftp_slot),
-          remote_home_(remote_home),
-          cancel_(cancel),
-          io_buffer_(io_buffer),
-          local_path_(local_path),
-          remote_path_(remote_path),
-          options_(options) {}
-
-protected:
-    absl::Status Prepare(TransferResult* result, FileMetadata* src_meta,
-                         FileMetadata* dst_meta) override {
-        result->local_path = ExpandLocalTilde(local_path_);
-        result->remote_path = remote_path_;
-
-        auto local_st = StatLocalPath(result->local_path);
-        if (!local_st.ok()) {
-            return local_st.status();
-        }
-        if (!local_st->exists) {
-            return absl::NotFoundError(
-                absl::StrCat("Local source file not found: ", result->local_path));
-        }
-        if (local_st->is_dir) {
-            return absl::InvalidArgumentError(
-                absl::StrCat("Use PutPath() for directory upload: ", result->local_path));
-        }
-        if (!local_st->is_regular) {
-            return absl::InvalidArgumentError(
-                absl::StrCat("Local source is not a regular file: ", result->local_path));
-        }
-        src_meta->exists = true;
-        src_meta->size = local_st->size;
-        src_meta->mtime = local_st->mtime;
-        const long perms = static_cast<long>(local_st->permissions & 0777U);
-        local_mode_ = perms != 0 ? perms : static_cast<long>(defaults::kDefaultRemoteFileMode);
-        src_size_ = src_meta->size;
-        src_mtime_ = src_meta->mtime;
-
-        absl::Status conn_st = conn_->EnsureConnected();
-        if (!conn_st.ok()) {
-            return conn_st;
-        }
-        SftpClient* sftp = sftp_slot_->get();
-
-        const bool remote_is_concrete_path =
-            !remote_path_.empty() && remote_path_.back() != '/' && remote_path_ != "~";
-
-        // Fast path: destination is a known file path and overwrite ignores destination metadata,
-        // so no remote Stat round-trip is needed at all.
-        if (options_.remote_is_exact_file && options_.on_exists == ConflictPolicy::kOverwrite &&
-            remote_is_concrete_path) {
-            auto exact = ResolveUploadRemotePath(result->local_path, remote_path_, *remote_home_,
-                                                 DestinationKind::kAuto);
-            if (!exact.ok()) {
-                return exact.status();
-            }
-            result->remote_path = std::move(*exact);
-            return absl::OkStatus();
-        }
-
-        DestinationKind dst_kind = DestinationKind::kAuto;
-        bool probed_same_path = false;
-        std::string probed_remote;
-        if (remote_is_concrete_path) {
-            auto probe = ResolveUploadRemotePath(result->local_path, remote_path_, *remote_home_,
-                                                 DestinationKind::kAuto);
-            if (!probe.ok()) {
-                return probe.status();
-            }
-            probed_remote = std::move(*probe);
-            auto st = sftp->Stat(probed_remote);
-            if (st.ok()) {
-                if (st->is_dir) {
-                    if (options_.remote_is_exact_file) {
-                        return absl::FailedPreconditionError(
-                            absl::StrCat("Remote destination is a directory: ", probed_remote));
-                    }
-                    dst_kind = DestinationKind::kDirectory;
-                } else {
-                    dst_meta->exists = true;
-                    dst_meta->size = st->size;
-                    dst_meta->mtime = st->mtime;
-                    probed_same_path = true;
-                }
-            } else if (absl::IsNotFound(st.status())) {
-                probed_same_path = true;
-            } else {
-                return st.status();
-            }
-        }
-
-        if (probed_same_path) {
-            result->remote_path = std::move(probed_remote);
-        } else {
-            auto resolved_remote =
-                ResolveUploadRemotePath(result->local_path, remote_path_, *remote_home_, dst_kind);
-            if (!resolved_remote.ok()) {
-                return resolved_remote.status();
-            }
-            result->remote_path = std::move(*resolved_remote);
-
-            auto st = sftp->Stat(result->remote_path);
-            if (st.ok()) {
-                if (st->is_dir) {
-                    return absl::FailedPreconditionError(
-                        absl::StrCat("Remote destination is a directory: ", result->remote_path));
-                }
-                dst_meta->exists = true;
-                dst_meta->size = st->size;
-                dst_meta->mtime = st->mtime;
-            } else if (!absl::IsNotFound(st.status())) {
-                return st.status();
-            }
-        }
-        return absl::OkStatus();
-    }
-
-    absl::Status EnsureParentDirectory(const TransferResult& result) override {
-        const absl::string_view parent = RemoteDirname(result.remote_path);
-        if (!parent.empty() && parent != "." && parent != "/") {
-            return (*sftp_slot_)->EnsureDir(parent);
-        }
-        return absl::OkStatus();
-    }
-
-    absl::Status OpenEndpoints(const TransferResult& result, bool is_resume, bool use_atomic,
-                               std::uint64_t start_offset) override {
-        errno = 0;
-        local_stream_.open(PathFromUtf8(result.local_path), std::ios::binary);
-        if (!local_stream_.is_open()) {
-            return absl::PermissionDeniedError(absl::StrCat(
-                "Cannot open local file ", result.local_path, ": ", FormatErrno(errno)));
-        }
-
-        write_target_ = use_atomic ? absl::StrCat(result.remote_path, defaults::kPartFileSuffix)
-                                   : result.remote_path;
-
-        unsigned long open_flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT;
-        if (!is_resume) {
-            open_flags |= LIBSSH2_FXF_TRUNC;
-        }
-        const long mode = options_.preserve_mode
-                              ? local_mode_
-                              : static_cast<long>(defaults::kDefaultRemoteFileMode);
-
-        auto handle = (*sftp_slot_)->OpenFile(write_target_, open_flags, mode);
-        if (!handle.ok()) {
-            return handle.status();
-        }
-        remote_handle_ = std::move(*handle);
-        part_created_ = use_atomic;
-
-        if (is_resume) {
-            local_stream_.seekg(static_cast<std::streamoff>(start_offset), std::ios::beg);
-            if (!local_stream_.good()) {
-                return absl::InternalError(absl::StrCat("seekg() failed on ", result.local_path));
-            }
-            remote_handle_.Seek(start_offset);
-        }
-        const std::uint64_t remaining =
-            (is_resume && src_size_ > start_offset) ? (src_size_ - start_offset) : src_size_;
-        EnsureIoBufferCapacity(io_buffer_, remaining, defaults::kBufferSizeBytes);
-        return absl::OkStatus();
-    }
-
-    std::string ProgressLabel(const TransferResult& result) const override {
-        return absl::StrCat("[", result.server_name, "] up ", RemoteBasename(result.remote_path));
-    }
-
-    absl::Status StreamData(TransferStreamObserver& observer,
-                            std::uint64_t* bytes_transferred) override {
-        const std::size_t refill_threshold = io_buffer_->size() / 2;
-        std::size_t offset = 0;
-        std::size_t buffered = 0;
-        bool eof = false;
-
-        while (!eof || offset < buffered) {
-            if (cancel_ != nullptr && cancel_->HasBeenNotified()) {
-                return absl::CancelledError("Upload cancelled");
-            }
-
-            std::size_t pending = buffered - offset;
-            if (!eof && pending < refill_threshold && pending < io_buffer_->size()) {
-                if (pending > 0 && offset > 0) {
-                    std::memmove(io_buffer_->data(), io_buffer_->data() + offset, pending);
-                }
-                offset = 0;
-                buffered = pending;
-
-                const std::size_t to_read = io_buffer_->size() - buffered;
-                local_stream_.read(io_buffer_->data() + buffered,
-                                   static_cast<std::streamsize>(to_read));
-                const std::size_t nread = static_cast<std::size_t>(local_stream_.gcount());
-                buffered += nread;
-                if (nread < to_read) {
-                    if (local_stream_.bad()) {
-                        return absl::InternalError("Error reading local file");
-                    }
-                    eof = true;
-                }
-                pending = buffered - offset;
-            }
-
-            if (pending == 0) {
-                break;
-            }
-
-            auto nwritten =
-                remote_handle_.Write(absl::MakeConstSpan(io_buffer_->data() + offset, pending));
-            if (!nwritten.ok()) {
-                return nwritten.status();
-            }
-            if (*nwritten == 0) {
-                return absl::InternalError("SFTP write returned 0 bytes");
-            }
-
-            absl::Status obs_st =
-                observer.OnChunk(absl::string_view(io_buffer_->data() + offset, *nwritten));
-            if (!obs_st.ok()) {
-                return obs_st;
-            }
-            *bytes_transferred += *nwritten;
-            offset += *nwritten;
-            if (offset == buffered) {
-                offset = 0;
-                buffered = 0;
-            }
-
-            (*ssh_slot_)->MaybeSendKeepalive();
-        }
-        return absl::OkStatus();
-    }
-
-    absl::Status Finalize(const TransferResult& result, bool use_atomic) override {
-        if (options_.preserve_mtime && src_mtime_ > 0) {
-            absl::Status mtime_st = remote_handle_.SetModTime(src_mtime_);
-            if (!mtime_st.ok()) {
-                YSFTP_LOG_DEBUG << "Could not preserve remote mtime on " << write_target_ << ": "
-                                << mtime_st;
-            }
-        }
-
-        absl::Status close_st = remote_handle_.Close();
-        CloseLocalFile();
-        if (!close_st.ok()) {
-            return close_st;
-        }
-
-        if (use_atomic) {
-            absl::Status rename_st = (*sftp_slot_)->Rename(write_target_, result.remote_path);
-            if (!rename_st.ok()) {
-                return rename_st;
-            }
-        }
-        part_created_ = false;
-        return absl::OkStatus();
-    }
-
-    void CleanupOnFailure(bool use_atomic, const absl::Status& failure_status) noexcept override {
-        remote_handle_.Close().IgnoreError();
-        CloseLocalFile();
-        if (use_atomic && part_created_ && *sftp_slot_ != nullptr &&
-            !IsTransportBroken(failure_status)) {
-            (*sftp_slot_)->Unlink(write_target_).IgnoreError();
-        }
-        part_created_ = false;
-    }
-
-private:
-    void CloseLocalFile() noexcept {
-        try {
-            if (local_stream_.is_open()) {
-                local_stream_.close();
-            }
-        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept cleanup path.
-        }
-    }
-
-    SftpConnection* conn_ = nullptr;
-    const std::unique_ptr<SshSession>* ssh_slot_ = nullptr;
-    const std::unique_ptr<SftpClient>* sftp_slot_ = nullptr;
-    const std::string* remote_home_ = nullptr;
-    const absl::Notification* cancel_ = nullptr;
-    std::vector<char>* io_buffer_ = nullptr;
-    std::string local_path_;
-    std::string remote_path_;
-    const TransferOptions& options_;
-
-    long local_mode_ = static_cast<long>(defaults::kDefaultRemoteFileMode);
-    std::uint64_t src_size_ = 0;
-    std::uint64_t src_mtime_ = 0;
-    std::ifstream local_stream_;
-    std::string write_target_;
-    bool part_created_ = false;
-    SftpHandle remote_handle_;
-};
-
-class DownloadFileTransfer final : public FileTransferTemplate {
-public:
-    DownloadFileTransfer(SftpConnection* conn, const std::unique_ptr<SshSession>* ssh_slot,
-                         const std::unique_ptr<SftpClient>* sftp_slot,
-                         const std::string* remote_home, const absl::Notification* cancel,
-                         std::vector<char>* io_buffer, absl::string_view remote_path,
-                         absl::string_view local_path, const TransferOptions& options,
-                         const FileAttributes* prefetched_attrs = nullptr)
-        : conn_(conn),
-          ssh_slot_(ssh_slot),
-          sftp_slot_(sftp_slot),
-          remote_home_(remote_home),
-          cancel_(cancel),
-          io_buffer_(io_buffer),
-          remote_path_(remote_path),
-          local_path_(local_path),
-          options_(options),
-          prefetched_attrs_(prefetched_attrs) {}
-
-protected:
-    absl::Status Prepare(TransferResult* result, FileMetadata* src_meta,
-                         FileMetadata* dst_meta) override {
-        result->remote_path = remote_path_;
-        result->local_path = local_path_;
-
-        absl::Status conn_st = conn_->EnsureConnected();
-        if (!conn_st.ok()) {
-            return conn_st;
-        }
-
-        if (remote_path_ == "~") {
-            result->remote_path = *remote_home_;
-        } else if (remote_path_.size() >= 2 && remote_path_[0] == '~' && remote_path_[1] == '/') {
-            result->remote_path =
-                JoinRemotePath(*remote_home_, absl::string_view(remote_path_).substr(2));
-        } else if (!remote_path_.empty() && remote_path_.front() != '/') {
-            result->remote_path = JoinRemotePath(*remote_home_, remote_path_);
-        } else {
-            result->remote_path = NormalizeRemotePath(remote_path_);
-        }
-
-        if (prefetched_attrs_ != nullptr && prefetched_attrs_->has_size &&
-            prefetched_attrs_->has_mtime && !prefetched_attrs_->is_dir &&
-            (!options_.preserve_mode || prefetched_attrs_->has_permissions)) {
-            remote_attrs_ = *prefetched_attrs_;
-        } else {
-            auto st = (*sftp_slot_)->Stat(result->remote_path);
-            if (!st.ok()) {
-                return st.status();
-            }
-            if (st->is_dir) {
-                return absl::InvalidArgumentError(
-                    absl::StrCat("Use GetPath() for directory download: ", result->remote_path));
-            }
-            remote_attrs_ = *st;
-        }
-        src_meta->exists = true;
-        src_meta->size = remote_attrs_.size;
-        src_meta->mtime = remote_attrs_.mtime;
-
-        std::error_code ec;
-        const std::string expanded_local = ExpandLocalTilde(local_path_);
-        const DestinationKind dst_kind =
-            (!expanded_local.empty() &&
-             std::filesystem::is_directory(PathFromUtf8(expanded_local), ec) && !ec)
-                ? DestinationKind::kDirectory
-                : DestinationKind::kAuto;
-        auto resolved_local = ResolveDownloadLocalPath(result->remote_path, local_path_, dst_kind);
-        if (!resolved_local.ok()) {
-            return resolved_local.status();
-        }
-        result->local_path = std::move(*resolved_local);
-
-        auto dst_st = StatLocalPath(result->local_path);
-        if (!dst_st.ok()) {
-            return dst_st.status();
-        }
-        if (dst_st->exists) {
-            if (dst_st->is_dir) {
-                return absl::FailedPreconditionError(
-                    absl::StrCat("Local destination is a directory: ", result->local_path));
-            }
-            if (dst_st->is_regular) {
-                dst_meta->exists = true;
-                dst_meta->size = dst_st->size;
-                dst_meta->mtime = dst_st->mtime;
-            }
-        }
-        return absl::OkStatus();
-    }
-
-    absl::Status EnsureParentDirectory(const TransferResult& result) override {
-        const std::filesystem::path parent = PathFromUtf8(result.local_path).parent_path();
-        if (!parent.empty()) {
-            std::error_code ec;
-            std::filesystem::create_directories(parent, ec);
-            if (ec) {
-                return absl::PermissionDeniedError(absl::StrCat(
-                    "Cannot create local directory ", PathToUtf8(parent), ": ", ec.message()));
-            }
-        }
-        return absl::OkStatus();
-    }
-
-    absl::Status OpenEndpoints(const TransferResult& result, bool is_resume, bool use_atomic,
-                               std::uint64_t start_offset) override {
-        auto handle = (*sftp_slot_)->OpenFile(result.remote_path, LIBSSH2_FXF_READ, 0);
-        if (!handle.ok()) {
-            return handle.status();
-        }
-        remote_handle_ = std::move(*handle);
-
-        write_target_ = use_atomic ? absl::StrCat(result.local_path, defaults::kPartFileSuffix)
-                                   : result.local_path;
-
-        const std::ios::openmode open_mode =
-            is_resume ? (std::ios::binary | std::ios::in | std::ios::out)
-                      : (std::ios::binary | std::ios::out | std::ios::trunc);
-        errno = 0;
-        local_stream_.open(PathFromUtf8(write_target_), open_mode);
-        if (!local_stream_.is_open()) {
-            return absl::PermissionDeniedError(absl::StrCat(
-                "Cannot open local file ", write_target_, " for writing: ", FormatErrno(errno)));
-        }
-        part_created_ = use_atomic;
-
-        start_offset_ = is_resume ? start_offset : 0;
-        if (is_resume) {
-            local_stream_.seekp(static_cast<std::streamoff>(start_offset), std::ios::beg);
-            if (!local_stream_.good()) {
-                return absl::InternalError(absl::StrCat("seekp() failed on ", write_target_));
-            }
-            remote_handle_.Seek(start_offset);
-        }
-        const std::uint64_t remaining =
-            (remote_attrs_.size > start_offset_) ? (remote_attrs_.size - start_offset_) : 0;
-        EnsureIoBufferCapacity(io_buffer_, remaining, kMaxDownloadReadBytes);
-        return absl::OkStatus();
-    }
-
-    std::string ProgressLabel(const TransferResult& result) const override {
-        return absl::StrCat("[", result.server_name, "] dn ", RemoteBasename(result.remote_path));
-    }
-
-    absl::Status StreamData(TransferStreamObserver& observer,
-                            std::uint64_t* bytes_transferred) override {
-        for (;;) {
-            if (cancel_ != nullptr && cancel_->HasBeenNotified()) {
-                return absl::CancelledError("Download cancelled");
-            }
-
-            // Cap each libssh2_sftp_read span by expected remaining bytes (within [32 KiB, 512
-            // KiB]) so libssh2's 4x read-ahead pipelines up to 2 MiB for large files without
-            // blasting hundreds of wasted SSH_FXP_READ packets when downloading small files.
-            const std::uint64_t current_offset = start_offset_ + *bytes_transferred;
-            const std::uint64_t expected_remaining =
-                (remote_attrs_.size > current_offset) ? (remote_attrs_.size - current_offset) : 0;
-            const std::size_t desired = expected_remaining > 0
-                                            ? static_cast<std::size_t>(std::min<std::uint64_t>(
-                                                  expected_remaining, kMaxDownloadReadBytes))
-                                            : kMinDownloadReadBytes;
-            const std::size_t read_len =
-                std::min(io_buffer_->size(), std::max(desired, kMinDownloadReadBytes));
-
-            auto nread = remote_handle_.Read(absl::MakeSpan(io_buffer_->data(), read_len));
-            if (!nread.ok()) {
-                return nread.status();
-            }
-            if (*nread == 0) {
-                break;  // EOF.
-            }
-
-            errno = 0;
-            local_stream_.write(io_buffer_->data(), static_cast<std::streamsize>(*nread));
-            if (!local_stream_.good()) {
-                return absl::InternalError(absl::StrCat("Failed writing local file ", write_target_,
-                                                        ": ", FormatErrno(errno)));
-            }
-
-            absl::Status obs_st = observer.OnChunk(absl::string_view(io_buffer_->data(), *nread));
-            if (!obs_st.ok()) {
-                return obs_st;
-            }
-            *bytes_transferred += *nread;
-            (*ssh_slot_)->MaybeSendKeepalive();
-        }
-        return absl::OkStatus();
-    }
-
-    absl::Status Finalize(const TransferResult& result, bool use_atomic) override {
-        errno = 0;
-        local_stream_.flush();
-        if (!local_stream_.good()) {
-            return absl::InternalError(absl::StrCat("Failed flushing local file ", write_target_,
-                                                    ": ", FormatErrno(errno)));
-        }
-        errno = 0;
-        local_stream_.close();
-        if (local_stream_.fail()) {
-            return absl::InternalError(absl::StrCat("Failed closing local file ", write_target_,
-                                                    ": ", FormatErrno(errno)));
-        }
-
-        if (options_.preserve_mode && remote_attrs_.has_permissions) {
-            ApplyLocalPermissions(write_target_, remote_attrs_.permissions);
-        }
-        if (options_.preserve_mtime && remote_attrs_.has_mtime) {
-            ApplyLocalModTime(write_target_, remote_attrs_.mtime);
-        }
-
-        absl::Status remote_close_st = remote_handle_.Close();
-        if (!remote_close_st.ok()) {
-            YSFTP_LOG_DEBUG << "Remote read handle close failed after complete download: "
-                            << remote_close_st;
-        }
-
-        if (use_atomic) {
-            absl::Status rename_st = AtomicReplaceLocalFile(write_target_, result.local_path);
-            if (!rename_st.ok()) {
-                return rename_st;
-            }
-        }
-        part_created_ = false;
-        return absl::OkStatus();
-    }
-
-    void CleanupOnFailure(bool use_atomic,
-                          const absl::Status& /*failure_status*/) noexcept override {
-        remote_handle_.Close().IgnoreError();
-        try {
-            if (local_stream_.is_open()) {
-                local_stream_.close();
-            }
-        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept cleanup path.
-        }
-        if (use_atomic && part_created_) {
-            RemoveLocalFileNoexcept(write_target_);
-        }
-        part_created_ = false;
-    }
-
-private:
-    SftpConnection* conn_ = nullptr;
-    const std::unique_ptr<SshSession>* ssh_slot_ = nullptr;
-    const std::unique_ptr<SftpClient>* sftp_slot_ = nullptr;
-    const std::string* remote_home_ = nullptr;
-    const absl::Notification* cancel_ = nullptr;
-    std::vector<char>* io_buffer_ = nullptr;
-    std::string remote_path_;
-    std::string local_path_;
-    const TransferOptions& options_;
-    const FileAttributes* prefetched_attrs_ = nullptr;
-
-    FileAttributes remote_attrs_;
-    std::uint64_t start_offset_ = 0;
-    std::fstream local_stream_;
-    std::string write_target_;
-    bool part_created_ = false;
-    SftpHandle remote_handle_;
-};
-
 }  // namespace
 
 SftpConnection::SftpConnection(ServerConfig server, const absl::Notification* cancel)
@@ -753,6 +53,21 @@ SftpConnection::SftpConnection(ServerConfig server, const absl::Notification* ca
 
 SftpConnection::~SftpConnection() {
     Close();
+}
+
+SftpConnection& SftpConnection::operator=(SftpConnection&& other) noexcept {
+    if (this != &other) {
+        // Must destroy sftp_ before ssh_ before overwriting ssh_ with other.ssh_.
+        Close();
+        server_ = std::move(other.server_);
+        cancel_ = other.cancel_;
+        remote_home_ = std::move(other.remote_home_);
+        io_buffer_ = std::move(other.io_buffer_);
+        ssh_ = std::move(other.ssh_);
+        sftp_ = std::move(other.sftp_);
+        other.cancel_ = nullptr;
+    }
+    return *this;
 }
 
 absl::Status SftpConnection::EnsureConnected() {
@@ -792,16 +107,12 @@ void SftpConnection::Close() {
 
 TransferResult SftpConnection::PutFile(absl::string_view local_path, absl::string_view remote_path,
                                        const TransferOptions& options) {
-    UploadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_, &io_buffer_,
-                                local_path, remote_path, options);
-    return transfer.Execute(server_.name, TransferAction::kUpload, options);
+    return ExecuteFileUpload(*this, local_path, remote_path, options);
 }
 
 TransferResult SftpConnection::GetFile(absl::string_view remote_path, absl::string_view local_path,
                                        const TransferOptions& options) {
-    DownloadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_, &io_buffer_,
-                                  remote_path, local_path, options);
-    return transfer.Execute(server_.name, TransferAction::kDownload, options);
+    return ExecuteFileDownload(*this, remote_path, local_path, options);
 }
 
 std::string SftpConnection::ResolveRemoteDirectoryRoot(absl::string_view remote_path,
@@ -959,6 +270,12 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                                                     absl::string_view local_path,
                                                     const TransferOptions& options) {
     const absl::Time start = absl::Now();
+    if (remote_path.empty()) {
+        return {MakeErrorResult(
+            server_.name, TransferAction::kDownload, std::string(local_path), "",
+            absl::InvalidArgumentError("Remote source path must not be empty"), start)};
+    }
+
     absl::Status conn_status = EnsureConnected();
     if (!conn_status.ok()) {
         return {MakeErrorResult(server_.name, TransferAction::kDownload, std::string(local_path),
@@ -975,7 +292,7 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                                 remote_root, root_stat.status(), start)};
     }
     if (!root_stat->is_dir) {
-        return {GetFile(remote_path, local_path, options)};
+        return {ExecuteFileDownload(*this, remote_root, local_path, options, &(*root_stat))};
     }
 
     auto local_root_or = ResolveDownloadLocalRoot(remote_root, local_path);
@@ -984,123 +301,86 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                                 local_root_or.status(), start)};
     }
     const std::filesystem::path local_root = std::move(*local_root_or);
+    const std::string local_root_str = PathToUtf8(local_root);
 
     std::error_code ec;
     if (defaults::kAutoCreateDirs) {
         std::filesystem::create_directories(local_root, ec);
         if (ec) {
             return {MakeErrorResult(
-                server_.name, TransferAction::kDownload, local_root.string(), remote_root,
+                server_.name, TransferAction::kDownload, local_root_str, remote_root,
                 absl::PermissionDeniedError(absl::StrCat("Cannot create local directory ",
-                                                         local_root.string(), ": ", ec.message())),
+                                                         local_root_str, ": ", ec.message())),
                 start)};
         }
     }
 
-    absl::flat_hash_set<std::string> visited_remote_dirs;
-    if (options.follow_symlinks) {
-        auto root_real = sftp_->RealPath(remote_root);
-        visited_remote_dirs.insert(root_real.ok() ? *root_real : remote_root);
-    }
+    RemoteWalkOptions walk_opts;
+    walk_opts.include = options.include;
+    walk_opts.exclude = options.exclude;
+    walk_opts.follow_symlinks = options.follow_symlinks;
+    walk_opts.cancel = cancel_;
+
+    const RemoteWalkResult walk = WalkRemoteDirectory(*sftp_, remote_root, walk_opts);
 
     std::vector<TransferResult> results;
-    struct PendingRemoteDir {
-        std::string remote_dir;
-        std::string rel_posix;
-    };
-    std::deque<PendingRemoteDir> queue;
-    queue.push_back(PendingRemoteDir{remote_root, ""});
+    results.reserve(walk.errors.size() + walk.entries.size());
+    for (const RemoteWalkError& err : walk.errors) {
+        results.push_back(MakeErrorResult(server_.name, TransferAction::kDownload, local_root_str,
+                                          err.remote_path, err.status, start));
+    }
+    if (walk.transport_broken) {
+        Close();
+    }
+    if (walk.cancelled) {
+        results.push_back(MakeErrorResult(server_.name, TransferAction::kDownload, local_root_str,
+                                          remote_root, absl::CancelledError("Download cancelled"),
+                                          start));
+        return results;
+    }
+    if (walk.transport_broken) {
+        return results;
+    }
 
-    bool transport_aborted = false;
-    while (!queue.empty() && !transport_aborted) {
+    TransferOptions file_opts = options;
+    file_opts.local_is_exact_file = true;
+    file_opts.include.clear();
+    file_opts.exclude.clear();
+
+    for (const RemoteWalkEntry& entry : walk.entries) {
         if (cancel_ != nullptr && cancel_->HasBeenNotified()) {
             results.push_back(MakeErrorResult(server_.name, TransferAction::kDownload,
-                                              local_root.string(), remote_root,
+                                              local_root_str, entry.remote_path,
                                               absl::CancelledError("Download cancelled"), start));
             break;
         }
 
-        const PendingRemoteDir current = std::move(queue.front());
-        queue.pop_front();
-
-        auto entries = sftp_->ListDir(current.remote_dir);
-        if (!entries.ok()) {
-            const bool broken = IsTransportBroken(entries.status());
-            results.push_back(MakeErrorResult(server_.name, TransferAction::kDownload,
-                                              local_root.string(), current.remote_dir,
-                                              entries.status(), start));
-            if (broken) {
-                Close();
-                break;
+        if (entry.is_empty_dir) {
+            if (defaults::kAutoCreateDirs) {
+                const std::filesystem::path empty_local =
+                    local_root / PathFromUtf8(entry.rel_posix);
+                std::filesystem::create_directories(empty_local, ec);
+                if (ec) {
+                    const std::string empty_str = PathToUtf8(empty_local);
+                    results.push_back(MakeErrorResult(
+                        server_.name, TransferAction::kDownload, empty_str, entry.remote_path,
+                        absl::PermissionDeniedError(absl::StrCat("Cannot create local directory ",
+                                                                 empty_str, ": ", ec.message())),
+                        start));
+                    ec.clear();
+                }
             }
             continue;
         }
 
-        bool has_children = false;
-        for (const DirEntry& entry : *entries) {
-            if (cancel_ != nullptr && cancel_->HasBeenNotified()) {
-                results.push_back(MakeErrorResult(
-                    server_.name, TransferAction::kDownload, local_root.string(),
-                    current.remote_dir, absl::CancelledError("Download cancelled"), start));
-                return results;
-            }
-
-            ResolvedRemoteEntry resolved =
-                ResolveRemoteDirEntry(*sftp_, current.remote_dir, current.rel_posix, entry, options,
-                                      &visited_remote_dirs);
-            if (resolved.kind == RemoteEntryKind::kSkip) {
-                continue;
-            }
-            if (resolved.kind == RemoteEntryKind::kError) {
-                const bool broken = IsTransportBroken(resolved.error);
-                const std::string err_remote =
-                    resolved.child_remote.empty() ? current.remote_dir : resolved.child_remote;
-                results.push_back(MakeErrorResult(server_.name, TransferAction::kDownload,
-                                                  local_root.string(), err_remote,
-                                                  std::move(resolved.error), start));
-                if (broken) {
-                    Close();
-                    transport_aborted = true;
-                    break;
-                }
-                continue;
-            }
-
-            has_children = true;
-            if (resolved.kind == RemoteEntryKind::kDirectory) {
-                queue.push_back(PendingRemoteDir{std::move(resolved.child_remote),
-                                                 std::move(resolved.rel_posix)});
-            } else if (resolved.kind == RemoteEntryKind::kRegularFile) {
-                const std::filesystem::path dst_file =
-                    local_root / PathFromUtf8(resolved.rel_posix);
-                DownloadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_,
-                                              &io_buffer_, resolved.child_remote,
-                                              PathToUtf8(dst_file), options, &resolved.attrs);
-                TransferResult file_res =
-                    transfer.Execute(server_.name, TransferAction::kDownload, options);
-                const bool broken = IsTransportBroken(file_res.status);
-                results.push_back(std::move(file_res));
-                if (broken) {
-                    Close();
-                    transport_aborted = true;
-                    break;
-                }
-            }
-        }
-
-        if (!transport_aborted && !has_children && !current.rel_posix.empty() &&
-            options.include.empty() && defaults::kAutoCreateDirs) {
-            const std::filesystem::path empty_local = local_root / PathFromUtf8(current.rel_posix);
-            std::filesystem::create_directories(empty_local, ec);
-            if (ec) {
-                const std::string empty_str = PathToUtf8(empty_local);
-                results.push_back(MakeErrorResult(
-                    server_.name, TransferAction::kDownload, empty_str, current.remote_dir,
-                    absl::PermissionDeniedError(absl::StrCat("Cannot create local directory ",
-                                                             empty_str, ": ", ec.message())),
-                    start));
-                ec.clear();
-            }
+        const std::filesystem::path dst_file = local_root / PathFromUtf8(entry.rel_posix);
+        TransferResult file_res = ExecuteFileDownload(
+            *this, entry.remote_path, PathToUtf8(dst_file), file_opts, &entry.attrs);
+        const bool broken = IsTransportBroken(file_res.status);
+        results.push_back(std::move(file_res));
+        if (broken) {
+            Close();
+            break;
         }
     }
 

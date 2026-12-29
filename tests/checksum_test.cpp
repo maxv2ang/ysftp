@@ -50,6 +50,10 @@ TEST(ChecksumTest, ComputesFileSha256) {
     auto digest = ysftp::ComputeFileSha256(ysftp::PathToUtf8(tmp_file));
     ASSERT_TRUE(digest.ok()) << digest.status();
     EXPECT_EQ(*digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // Passing a directory must fail instead of silently returning SHA-256("").
+    auto dir_digest = ysftp::ComputeFileSha256(ysftp::PathToUtf8(testing::TempDir()));
+    EXPECT_FALSE(dir_digest.ok());
 }
 
 }  // namespace

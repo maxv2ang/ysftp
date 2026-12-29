@@ -25,13 +25,21 @@ std::string NormalizeRemotePath(absl::string_view path);
 // Joins two POSIX remote path components cleanly.
 std::string JoinRemotePath(absl::string_view base, absl::string_view child);
 
+// Returns the final component of a local path (handles both '/' and '\\' separators).
+absl::string_view LocalBasename(absl::string_view path);
+
 // Returns the final component of a POSIX remote path.
 absl::string_view RemoteBasename(absl::string_view path);
 
 // Returns the parent directory of a POSIX remote path.
 absl::string_view RemoteDirname(absl::string_view path);
 
-// Returns true if a relative path attempts directory traversal ('..' segment or absolute root).
+// Returns true if name is a safe single-segment filename/directory name across POSIX and Windows
+// (non-empty, not "." or "..", no '/', '\\', '\0', and no Windows drive prefix like "C:").
+bool IsSafePathComponent(absl::string_view name);
+
+// Returns true if a relative path attempts directory traversal ('..' segment, absolute root,
+// backslash separator, embedded NUL, or Windows drive prefix).
 bool HasPathTraversal(absl::string_view relative_path);
 
 // Expands {server}, {host}, and {basename} placeholders in a destination path pattern.

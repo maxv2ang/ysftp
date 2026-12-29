@@ -131,6 +131,7 @@ endfunction()
 # Core library (shared by ysftp CLI and unit tests)
 # ------------------------------------------------------------------------------
 add_library(ysftp_core STATIC
+  src/cli.cpp
   src/config/config.cpp
   src/net/tcp_socket.cpp
   src/ssh/auth_chain.cpp
@@ -140,8 +141,10 @@ add_library(ysftp_core STATIC
   src/transfer/conflict.cpp
   src/transfer/connection.cpp
   src/transfer/file_transfer_template.cpp
+  src/transfer/file_transfers.cpp
   src/transfer/planner.cpp
   src/transfer/progress.cpp
+  src/transfer/remote_walk.cpp
   src/transfer/retry_policy.cpp
   src/transfer/scheduler.cpp
   src/transfer/transfer_observer.cpp
@@ -177,6 +180,7 @@ target_link_libraries(ysftp_core
     absl::flags_usage
     absl::flat_hash_map
     absl::flat_hash_set
+    absl::function_ref
     absl::inlined_vector
     absl::log
     absl::log_globals
@@ -271,6 +275,7 @@ if(YSFTP_BUILD_TESTS)
   add_executable(ysftp_tests
     tests/auth_chain_test.cpp
     tests/checksum_test.cpp
+    tests/cli_test.cpp
     tests/config_test.cpp
     tests/conflict_test.cpp
     tests/glob_test.cpp

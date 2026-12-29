@@ -31,6 +31,23 @@ TEST(PathUtilTest, DetectsPathTraversal) {
     EXPECT_TRUE(ysftp::HasPathTraversal("../escape.txt"));
     EXPECT_TRUE(ysftp::HasPathTraversal("sub/../../escape.txt"));
     EXPECT_TRUE(ysftp::HasPathTraversal("/etc/passwd"));
+    EXPECT_TRUE(ysftp::HasPathTraversal(R"(..\escape.txt)"));
+    EXPECT_TRUE(ysftp::HasPathTraversal(R"(\Windows\System32\evil.dll)"));
+    EXPECT_TRUE(ysftp::HasPathTraversal(R"(C:evil.txt)"));
+    EXPECT_TRUE(ysftp::HasPathTraversal(R"(C:\evil.txt)"));
+    EXPECT_TRUE(ysftp::HasPathTraversal("./C:evil.txt"));
+    EXPECT_TRUE(ysftp::HasPathTraversal("sub/../C:evil.txt"));
+    EXPECT_TRUE(ysftp::HasPathTraversal(std::string("bad\0name", 8)));
+    EXPECT_EQ(ysftp::LocalBasename(R"(C:\deploy\app.tar.gz)"), "app.tar.gz");
+
+    EXPECT_TRUE(ysftp::IsSafePathComponent("report.tar.gz"));
+    EXPECT_FALSE(ysftp::IsSafePathComponent(""));
+    EXPECT_FALSE(ysftp::IsSafePathComponent("."));
+    EXPECT_FALSE(ysftp::IsSafePathComponent(".."));
+    EXPECT_FALSE(ysftp::IsSafePathComponent("a/b"));
+    EXPECT_FALSE(ysftp::IsSafePathComponent(R"(..\..\evil.txt)"));
+    EXPECT_FALSE(ysftp::IsSafePathComponent("C:foo"));
+    EXPECT_FALSE(ysftp::IsSafePathComponent(std::string("a\0b", 3)));
 }
 
 TEST(PathUtilTest, ExpandsPathTemplatesAndResolvesDestinations) {

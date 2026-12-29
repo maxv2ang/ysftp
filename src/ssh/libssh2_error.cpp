@@ -10,8 +10,6 @@ namespace {
 
 absl::StatusCode MapLibssh2Errno(int err) {
     switch (err) {
-        case LIBSSH2_ERROR_NONE:
-            return absl::StatusCode::kOk;
         case LIBSSH2_ERROR_TIMEOUT:
         case LIBSSH2_ERROR_SOCKET_TIMEOUT:
             return absl::StatusCode::kDeadlineExceeded;
@@ -42,8 +40,6 @@ absl::StatusCode MapLibssh2Errno(int err) {
 
 absl::StatusCode MapSftpErrno(unsigned long sftp_errno) {
     switch (sftp_errno) {
-        case LIBSSH2_FX_OK:
-            return absl::StatusCode::kOk;
         case LIBSSH2_FX_NO_SUCH_FILE:
         case LIBSSH2_FX_NO_SUCH_PATH:
             return absl::StatusCode::kNotFound;
@@ -173,9 +169,11 @@ absl::Status SftpError(LIBSSH2_SFTP* sftp, LIBSSH2_SESSION* session, absl::strin
     const int err = libssh2_session_last_errno(session);
     if (err == LIBSSH2_ERROR_SFTP_PROTOCOL && sftp != nullptr) {
         const unsigned long sftp_errno = libssh2_sftp_last_error(sftp);
-        return absl::Status(MapSftpErrno(sftp_errno),
-                            absl::StrCat(context, ": ", SftpStatusCodeName(sftp_errno),
-                                         " (sftp_err=", sftp_errno, ")"));
+        if (sftp_errno != LIBSSH2_FX_OK) {
+            return absl::Status(MapSftpErrno(sftp_errno),
+                                absl::StrCat(context, ": ", SftpStatusCodeName(sftp_errno),
+                                             " (sftp_err=", sftp_errno, ")"));
+        }
     }
     return Libssh2SessionError(session, context);
 }

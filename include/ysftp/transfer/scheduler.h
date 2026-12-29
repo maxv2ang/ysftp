@@ -41,7 +41,9 @@ using TransferCommand =
 
 TransferAction CommandAction(const TransferCommand& cmd);
 absl::string_view CommandLocalPath(const TransferCommand& cmd);
+absl::string_view CommandLocalPath(const TransferCommand&&) = delete;
 absl::string_view CommandRemotePath(const TransferCommand& cmd);
+absl::string_view CommandRemotePath(const TransferCommand&&) = delete;
 std::vector<TransferResult> ExecuteTransferCommand(SftpConnection& conn,
                                                    const TransferCommand& cmd);
 

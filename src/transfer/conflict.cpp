@@ -69,22 +69,22 @@ public:
 }  // namespace
 
 const ConflictStrategy& GetConflictStrategy(ConflictPolicy policy) {
-    static const OverwriteConflictStrategy kOverwrite;
-    static const SkipConflictStrategy kSkip;
-    static const NewerConflictStrategy kNewer;
-    static const ResumeConflictStrategy kResume;
+    static const auto* const kOverwrite = new OverwriteConflictStrategy();
+    static const auto* const kSkip = new SkipConflictStrategy();
+    static const auto* const kNewer = new NewerConflictStrategy();
+    static const auto* const kResume = new ResumeConflictStrategy();
 
     switch (policy) {
         case ConflictPolicy::kOverwrite:
-            return kOverwrite;
+            return *kOverwrite;
         case ConflictPolicy::kSkip:
-            return kSkip;
+            return *kSkip;
         case ConflictPolicy::kNewer:
-            return kNewer;
+            return *kNewer;
         case ConflictPolicy::kResume:
-            return kResume;
+            return *kResume;
     }
-    return kOverwrite;
+    return *kOverwrite;
 }
 
 std::unique_ptr<ConflictStrategy> CreateConflictStrategy(ConflictPolicy policy) {

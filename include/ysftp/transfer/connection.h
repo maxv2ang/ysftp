@@ -27,6 +27,9 @@ struct TransferOptions {
     // path (never an existing directory to upload into). With on_exists=overwrite this lets the
     // upload skip the remote destination Stat round-trip entirely.
     bool remote_is_exact_file = false;
+    // Internal hint set by remote directory expansion: local_path is already an exact local file
+    // path (never expand '~' again or descend into an existing directory of the same name).
+    bool local_is_exact_file = false;
     std::vector<std::string> include;
     std::vector<std::string> exclude;
     ProgressReporter* progress = nullptr;  // Optional non-owning observer.
@@ -58,7 +61,7 @@ public:
     SftpConnection& operator=(const SftpConnection&) = delete;
 
     SftpConnection(SftpConnection&&) noexcept = default;
-    SftpConnection& operator=(SftpConnection&&) noexcept = default;
+    SftpConnection& operator=(SftpConnection&& other) noexcept;
 
     const ServerConfig& server() const { return server_; }
     bool is_connected() const { return ssh_ != nullptr && sftp_ != nullptr; }
@@ -86,6 +89,8 @@ public:
                                         const TransferOptions& options = {});
 
 private:
+    friend class FileTransferAccess;
+
     std::string ResolveRemoteDirectoryRoot(absl::string_view remote_path,
                                            absl::string_view fallback_dir_name) const;
 

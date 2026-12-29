@@ -1,6 +1,7 @@
 #include "ysftp/ssh/auth_chain.h"
 
 #include <libssh2.h>
+#include <openssl/crypto.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -77,15 +78,36 @@ void KeyboardInteractiveCallback(const char* /*name*/, int /*name_len*/,
 absl::Status TryPublicKeyFileAuth(SshSession& ssh, absl::string_view user,
                                   const std::string& priv_key, const char* passphrase,
                                   absl::Time deadline) {
+    if (ssh.raw() == nullptr) {
+        return absl::FailedPreconditionError("SSH session is not connected");
+    }
+
+    auto priv_data = ReadLocalFileToString(priv_key);
+    if (!priv_data.ok()) {
+        return absl::UnauthenticatedError(absl::StrCat("Cannot read private key file '", priv_key,
+                                                       "': ", priv_data.status().message()));
+    }
+    absl::Cleanup cleanse_priv = [&priv_data] {
+        if (!priv_data->empty()) {
+            OPENSSL_cleanse(priv_data->data(), priv_data->size());
+        }
+    };
+
+    std::string pub_data;
     const std::string pub_candidate = absl::StrCat(priv_key, ".pub");
     std::error_code ec;
-    const bool has_pub = std::filesystem::exists(PathFromUtf8(pub_candidate), ec) && !ec;
-    const char* pub_path = has_pub ? pub_candidate.c_str() : nullptr;
+    if (std::filesystem::exists(PathFromUtf8(pub_candidate), ec) && !ec) {
+        auto read_pub = ReadLocalFileToString(pub_candidate);
+        if (read_pub.ok()) {
+            pub_data = std::move(*read_pub);
+        }
+    }
+    const char* pub_ptr = pub_data.empty() ? nullptr : pub_data.data();
 
     for (;;) {
-        const int rc = libssh2_userauth_publickey_fromfile_ex(
-            ssh.raw(), user.data(), static_cast<unsigned int>(user.size()), pub_path,
-            priv_key.c_str(), passphrase);
+        const int rc = libssh2_userauth_publickey_frommemory(
+            ssh.raw(), user.data(), user.size(), pub_ptr, pub_data.size(), priv_data->data(),
+            priv_data->size(), passphrase);
         if (rc == 0) {
             YSFTP_LOG_DEBUG << "Authenticated using public key: " << priv_key;
             return absl::OkStatus();
@@ -101,17 +123,21 @@ absl::Status TryPublicKeyFileAuth(SshSession& ssh, absl::string_view user,
     }
 }
 
+bool HasConnectedSession(const AuthContext& ctx) {
+    return ctx.ssh != nullptr && ctx.ssh->raw() != nullptr && ctx.server != nullptr;
+}
+
 class PublicKeyFileAuthHandler final : public AuthHandler {
 public:
     absl::string_view name() const override { return "publickey-file"; }
 
     bool CanHandle(const AuthContext& ctx) const override {
-        return ctx.ssh != nullptr && ctx.server != nullptr && ctx.server->private_key.has_value() &&
+        return HasConnectedSession(ctx) && ctx.server->private_key.has_value() &&
                IsAuthMethodOffered(ctx.offered_methods, "publickey");
     }
 
     absl::Status Authenticate(const AuthContext& ctx) const override {
-        if (ctx.ssh == nullptr || ctx.server == nullptr) {
+        if (!HasConnectedSession(ctx)) {
             return absl::InvalidArgumentError("Invalid auth context");
         }
         if (!ctx.server->private_key.has_value()) {
@@ -129,13 +155,13 @@ public:
     absl::string_view name() const override { return "ssh-agent"; }
 
     bool CanHandle(const AuthContext& ctx) const override {
-        return ctx.ssh != nullptr && ctx.server != nullptr &&
-               !ctx.server->private_key.has_value() && !ctx.server->password.has_value() &&
+        return HasConnectedSession(ctx) && !ctx.server->private_key.has_value() &&
+               !ctx.server->password.has_value() &&
                IsAuthMethodOffered(ctx.offered_methods, "publickey");
     }
 
     absl::Status Authenticate(const AuthContext& ctx) const override {
-        if (ctx.ssh == nullptr || ctx.server == nullptr) {
+        if (!HasConnectedSession(ctx)) {
             return absl::InvalidArgumentError("Invalid auth context");
         }
         SshSession& ssh = *ctx.ssh;
@@ -209,13 +235,13 @@ public:
     absl::string_view name() const override { return "default-keys"; }
 
     bool CanHandle(const AuthContext& ctx) const override {
-        return ctx.ssh != nullptr && ctx.server != nullptr &&
-               !ctx.server->private_key.has_value() && !ctx.server->password.has_value() &&
+        return HasConnectedSession(ctx) && !ctx.server->private_key.has_value() &&
+               !ctx.server->password.has_value() &&
                IsAuthMethodOffered(ctx.offered_methods, "publickey");
     }
 
     absl::Status Authenticate(const AuthContext& ctx) const override {
-        if (ctx.ssh == nullptr || ctx.server == nullptr) {
+        if (!HasConnectedSession(ctx)) {
             return absl::InvalidArgumentError("Invalid auth context");
         }
         constexpr absl::string_view kDefaultKeys[] = {
@@ -247,12 +273,12 @@ public:
     absl::string_view name() const override { return "password"; }
 
     bool CanHandle(const AuthContext& ctx) const override {
-        return ctx.ssh != nullptr && ctx.server != nullptr && ctx.server->password.has_value() &&
+        return HasConnectedSession(ctx) && ctx.server->password.has_value() &&
                IsAuthMethodOffered(ctx.offered_methods, "password");
     }
 
     absl::Status Authenticate(const AuthContext& ctx) const override {
-        if (ctx.ssh == nullptr || ctx.server == nullptr) {
+        if (!HasConnectedSession(ctx)) {
             return absl::InvalidArgumentError("Invalid auth context");
         }
         if (!ctx.server->password.has_value()) {
@@ -287,12 +313,12 @@ public:
     absl::string_view name() const override { return "keyboard-interactive"; }
 
     bool CanHandle(const AuthContext& ctx) const override {
-        return ctx.ssh != nullptr && ctx.server != nullptr && ctx.server->password.has_value() &&
+        return HasConnectedSession(ctx) && ctx.server->password.has_value() &&
                IsAuthMethodOffered(ctx.offered_methods, "keyboard-interactive");
     }
 
     absl::Status Authenticate(const AuthContext& ctx) const override {
-        if (ctx.ssh == nullptr || ctx.server == nullptr) {
+        if (!HasConnectedSession(ctx)) {
             return absl::InvalidArgumentError("Invalid auth context");
         }
         if (!ctx.server->password.has_value()) {

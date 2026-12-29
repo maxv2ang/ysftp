@@ -13,6 +13,10 @@ namespace ysftp {
 // Auth, permission, config, cancellation, disk-full, and not-found errors return false.
 bool IsRetryableError(const absl::Status& status);
 
+// Returns true when an error indicates the underlying SSH/SFTP transport can no longer be reused
+// (unavailable, timed out, or cancelled).
+bool IsTransportBroken(const absl::Status& status);
+
 // Computes exponential backoff delay for 0-based retry attempt (1s, 2s, 4s, ...), safely capped.
 absl::Duration ComputeRetryBackoff(int attempt,
                                    absl::Duration initial_backoff = defaults::kRetryInitialBackoff);

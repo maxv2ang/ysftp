@@ -1,16 +1,22 @@
 #include "ysftp/ssh/ssh_session.h"
 
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "ysftp/ssh/auth_chain.h"
 #include "ysftp/ssh/libssh2_error.h"
@@ -92,16 +98,36 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
     }
     absl::Cleanup free_nh = [nh] { libssh2_knownhost_free(nh); };
 
+    // Serialize known_hosts read-check-write across concurrent worker threads so TOFU updates
+    // never truncate/corrupt the file or drop peer keys.
+    static auto* const kKnownHostsMutex = new absl::Mutex();
+    absl::MutexLock known_hosts_lock(*kKnownHostsMutex);
+
     std::error_code ec;
+    const std::filesystem::path kh_path = PathFromUtf8(server.known_hosts_file);
     const bool kh_exists =
-        !server.known_hosts_file.empty() && std::filesystem::exists(server.known_hosts_file, ec);
+        !server.known_hosts_file.empty() && std::filesystem::exists(kh_path, ec) && !ec;
     if (kh_exists) {
-        const int read_rc = libssh2_knownhost_readfile(nh, server.known_hosts_file.c_str(),
-                                                       LIBSSH2_KNOWNHOST_FILE_OPENSSH);
-        if (read_rc < 0) {
+        auto kh_content = ReadLocalFileToString(server.known_hosts_file);
+        if (!kh_content.ok()) {
             return absl::PermissionDeniedError(absl::StrCat("Failed to read known_hosts file '",
                                                             server.known_hosts_file,
-                                                            "' (err=", read_rc, ")"));
+                                                            "': ", kh_content.status().message()));
+        }
+        for (absl::string_view line : absl::StrSplit(*kh_content, '\n')) {
+            if (!line.empty() && line.back() == '\r') {
+                line.remove_suffix(1);
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const int read_rc = libssh2_knownhost_readline(nh, line.data(), line.size(),
+                                                           LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+            if (read_rc != 0) {
+                return absl::PermissionDeniedError(
+                    absl::StrCat("Failed to parse known_hosts file '", server.known_hosts_file,
+                                 "' (err=", read_rc, ")"));
+            }
         }
     }
 
@@ -127,7 +153,7 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
                     "Unknown host key for ", server.host, ":", server.port, " (", fingerprint,
                     ") under host_key=strict policy; add it to ", server.known_hosts_file));
             }
-            // HostKeyPolicy::kAcceptNew (TOFU): trust on first use and persist to known_hosts.
+            // HostKeyPolicy::kAcceptNew (TOFU): trust on first use and persist atomically.
             const std::string host_entry = (server.port == defaults::kPort)
                                                ? server.host
                                                : absl::StrCat("[", server.host, "]:", server.port);
@@ -139,22 +165,75 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
                     absl::StrCat("Failed to record new host key for ", host_entry));
             }
             if (!server.known_hosts_file.empty()) {
-                const std::filesystem::path kh_path = PathFromUtf8(server.known_hosts_file);
                 const std::filesystem::path parent = kh_path.parent_path();
                 if (!parent.empty()) {
-                    std::filesystem::create_directories(parent, ec);
-                    if (!ec) {
+                    const bool created = std::filesystem::create_directories(parent, ec);
+                    if (created && !ec) {
                         SetLocalPermissions(PathToUtf8(parent), 0700).IgnoreError();
                     }
                 }
-                const int write_rc = libssh2_knownhost_writefile(
-                    nh, server.known_hosts_file.c_str(), LIBSSH2_KNOWNHOST_FILE_OPENSSH);
-                if (write_rc != 0) {
+
+                std::string serialized;
+                std::vector<char> line_buf(4096);
+                struct libssh2_knownhost* store = nullptr;
+                struct libssh2_knownhost* prev = nullptr;
+                bool serialize_ok = true;
+                for (;;) {
+                    const int get_rc = libssh2_knownhost_get(nh, &store, prev);
+                    if (get_rc == 1) {
+                        break;
+                    }
+                    if (get_rc < 0 || store == nullptr) {
+                        serialize_ok = false;
+                        break;
+                    }
+                    std::size_t out_len = 0;
+                    int wr_rc =
+                        libssh2_knownhost_writeline(nh, store, line_buf.data(), line_buf.size(),
+                                                    &out_len, LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+                    if (wr_rc == LIBSSH2_ERROR_BUFFER_TOO_SMALL && out_len > 0) {
+                        line_buf.resize(out_len + 1);
+                        wr_rc =
+                            libssh2_knownhost_writeline(nh, store, line_buf.data(), line_buf.size(),
+                                                        &out_len, LIBSSH2_KNOWNHOST_FILE_OPENSSH);
+                    }
+                    if (wr_rc != 0) {
+                        serialize_ok = false;
+                        break;
+                    }
+                    serialized.append(line_buf.data(), out_len);
+                    prev = store;
+                }
+
+                static std::atomic<std::uint64_t> tmp_seq{0};
+                const std::string tmp_path =
+                    absl::StrCat(server.known_hosts_file, ".ysftp.tmp.",
+                                 tmp_seq.fetch_add(1, std::memory_order_relaxed));
+                absl::Cleanup remove_tmp = [&tmp_path] { RemoveLocalFileNoexcept(tmp_path); };
+
+                bool persisted = false;
+                if (serialize_ok) {
+                    std::FILE* fp = OpenLocalFile(tmp_path, "wb");
+                    if (fp != nullptr) {
+                        const bool wrote_all = serialized.empty() ||
+                                               std::fwrite(serialized.data(), 1, serialized.size(),
+                                                           fp) == serialized.size();
+                        const bool closed_ok = (std::fclose(fp) == 0);
+                        if (wrote_all && closed_ok) {
+                            SetLocalPermissions(tmp_path, 0600).IgnoreError();
+                            if (AtomicReplaceLocalFile(tmp_path, server.known_hosts_file).ok()) {
+                                std::move(remove_tmp).Cancel();
+                                persisted = true;
+                            }
+                        }
+                    }
+                }
+
+                if (!persisted) {
                     YSFTP_LOG_WARN << "Accepted new host key for " << host_entry << " ("
                                    << fingerprint << ") but failed to persist to "
                                    << server.known_hosts_file;
                 } else {
-                    SetLocalPermissions(server.known_hosts_file, 0600).IgnoreError();
                     YSFTP_LOG_INFO << "Accepted and saved new host key for " << host_entry << " ("
                                    << fingerprint << ")";
                 }
@@ -251,7 +330,14 @@ void SshSession::Close() {
                 break;
             }
         }
-        libssh2_session_free(session_);
+        // Shut down the socket (without closing the handle yet) so any remaining non-blocking
+        // channel teardown inside libssh2_session_free() terminates instead of returning EAGAIN.
+        socket_.Shutdown();
+        for (int attempts = 0; attempts < 64; ++attempts) {
+            if (libssh2_session_free(session_) != LIBSSH2_ERROR_EAGAIN) {
+                break;
+            }
+        }
         session_ = nullptr;
     }
     socket_.Close();
@@ -306,7 +392,8 @@ absl::StatusOr<SshSession> SshSession::Connect(const ServerConfig& server,
     }
 
     libssh2_session_set_blocking(raw_session, 0);
-    (void)libssh2_session_flag(raw_session, LIBSSH2_FLAG_SIGPIPE, 1);
+    // LIBSSH2_FLAG_SIGPIPE=0 enables MSG_NOSIGNAL on send() where supported (Linux).
+    (void)libssh2_session_flag(raw_session, LIBSSH2_FLAG_SIGPIPE, 0);
     (void)libssh2_session_flag(raw_session, LIBSSH2_FLAG_COMPRESS, server.compression ? 1 : 0);
 
     // Prefer hardware-accelerated AEAD ciphers (AES-NI / ARMv8 Crypto via LibreSSL) over

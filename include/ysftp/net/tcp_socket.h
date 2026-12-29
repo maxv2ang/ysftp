@@ -54,6 +54,9 @@ public:
 
     SocketHandle fd() const { return fd_; }
     bool is_open() const { return fd_ != kInvalidSocket; }
+    // Shuts down both directions without closing the handle (useful to unblock non-blocking
+    // teardown).
+    void Shutdown() const;
     void Close();
 
 private:
