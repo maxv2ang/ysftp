@@ -70,8 +70,16 @@ TEST(LocalWalkTest, SkipsSymlinksByDefaultAndPreventsCyclesWhenFollowing) {
 
     WriteTextFile(root / "real.txt", "hello");
     std::filesystem::create_directories(root / "nested");
-    std::filesystem::create_symlink(root / "real.txt", root / "link.txt");
-    std::filesystem::create_directory_symlink(root, root / "nested" / "loop_back");
+    std::error_code sym_ec;
+    std::filesystem::create_symlink(root / "real.txt", root / "link.txt", sym_ec);
+    if (sym_ec) {
+        GTEST_SKIP() << "Symlink creation not permitted in this environment: " << sym_ec.message();
+    }
+    std::filesystem::create_directory_symlink(root, root / "nested" / "loop_back", sym_ec);
+    if (sym_ec) {
+        GTEST_SKIP() << "Directory symlink creation not permitted in this environment: "
+                     << sym_ec.message();
+    }
 
     // Default: symlinks are skipped.
     {

@@ -73,7 +73,7 @@ absl::StatusOr<std::size_t> SftpHandle::Read(absl::Span<char> buffer) {
     }
     const absl::Time deadline = absl::Now() + session_->io_timeout();
     for (;;) {
-        const ssize_t rc = libssh2_sftp_read(handle_, buffer.data(), buffer.size());
+        const auto rc = libssh2_sftp_read(handle_, buffer.data(), buffer.size());
         if (rc >= 0) {
             return static_cast<std::size_t>(rc);
         }
@@ -98,7 +98,7 @@ absl::StatusOr<std::size_t> SftpHandle::Write(absl::Span<const char> data) {
     }
     const absl::Time deadline = absl::Now() + session_->io_timeout();
     for (;;) {
-        const ssize_t rc = libssh2_sftp_write(handle_, data.data(), data.size());
+        const auto rc = libssh2_sftp_write(handle_, data.data(), data.size());
         if (rc >= 0) {
             return static_cast<std::size_t>(rc);
         }

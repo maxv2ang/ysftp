@@ -13,6 +13,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "ysftp/util/path_util.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -423,7 +424,7 @@ absl::StatusOr<AppConfig> ParseConfigFromString(absl::string_view yaml_content) 
 
 absl::StatusOr<AppConfig> LoadConfigFromFile(absl::string_view path) {
     const std::string expanded = ExpandLocalTilde(path);
-    std::ifstream file(expanded);
+    std::ifstream file(PathFromUtf8(expanded), std::ios::binary);
     if (!file.is_open()) {
         return absl::NotFoundError(absl::StrCat("Cannot open config file: ", expanded));
     }

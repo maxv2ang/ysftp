@@ -10,6 +10,7 @@
 #include "ysftp/util/local_walk.h"
 #include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -82,7 +83,7 @@ void TransferPlanner::LogDryRunPreview(const std::vector<PlannedTask>& plan) {
         }
         const std::string expanded_src = ExpandLocalTilde(item.resolved_from);
         std::error_code ec;
-        if (!std::filesystem::is_directory(expanded_src, ec) || ec) {
+        if (!std::filesystem::is_directory(PathFromUtf8(expanded_src), ec) || ec) {
             continue;
         }
         const LocalWalkResult& walk =
@@ -122,7 +123,7 @@ JobBuildResult TransferPlanner::ExpandToJobs(const std::vector<PlannedTask>& pla
         if (item.task->action == TransferAction::kUpload) {
             const std::string expanded_src = ExpandLocalTilde(item.resolved_from);
             std::error_code ec;
-            if (std::filesystem::is_directory(expanded_src, ec) && !ec) {
+            if (std::filesystem::is_directory(PathFromUtf8(expanded_src), ec) && !ec) {
                 std::string remote_root = item.resolved_to;
                 if (remote_root.empty()) {
                     remote_root = InferLocalDirFallbackName(expanded_src);
@@ -160,12 +161,12 @@ JobBuildResult TransferPlanner::ExpandToJobs(const std::vector<PlannedTask>& pla
                         if (entry.is_empty_dir) {
                             out.jobs.push_back(ScheduledJob{
                                 item.task->name, item.server,
-                                EnsureRemoteDirCommand{entry.full_path.string(), dst_remote}});
+                                EnsureRemoteDirCommand{PathToUtf8(entry.full_path), dst_remote}});
                         } else {
                             out.jobs.push_back(
                                 ScheduledJob{item.task->name, item.server,
-                                             UploadPathCommand{entry.full_path.string(), dst_remote,
-                                                               file_opts}});
+                                             UploadPathCommand{PathToUtf8(entry.full_path),
+                                                               dst_remote, file_opts}});
                         }
                     }
                 }

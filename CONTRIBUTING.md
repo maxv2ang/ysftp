@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `ysftp`! This guide covers settin
 
 ## Prerequisites
 
-- **C++17 compiler**: Clang or GCC (`clang++` / `g++`)
+- **C++17 compiler**: Clang, GCC (`clang++` / `g++`), or MSVC (Visual Studio 2022 on Windows)
 - **CMake** (>= 3.20) and **Ninja** (recommended; falls back to Make)
 - **Python 3** (for `scripts/format.py` and `scripts/tidy.py`)
 - **GoogleTest** (only required for building and running unit tests):

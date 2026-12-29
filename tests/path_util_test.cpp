@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+
 #include "absl/status/status.h"
 
 namespace {
@@ -57,21 +59,27 @@ TEST(PathUtilTest, ExpandsPathTemplatesAndResolvesDestinations) {
     ASSERT_TRUE(u4.ok()) << u4.status();
     EXPECT_EQ(*u4, "/opt/releases/app.tar.gz");
 
+    // Windows-style local path extracts basename cleanly for remote POSIX destination
+    auto u5 = ysftp::ResolveUploadRemotePath(R"(C:\Users\deploy\dist\app.tar.gz)", "/opt/releases/",
+                                             "/home/deploy", ysftp::DestinationKind::kAuto);
+    ASSERT_TRUE(u5.ok()) << u5.status();
+    EXPECT_EQ(*u5, "/opt/releases/app.tar.gz");
+
     // Download destination resolution
     auto d1 =
         ysftp::ResolveDownloadLocalPath("/var/log/app.log", "", ysftp::DestinationKind::kAuto);
     ASSERT_TRUE(d1.ok()) << d1.status();
-    EXPECT_EQ(*d1, "app.log");
+    EXPECT_EQ(std::filesystem::path(*d1).generic_string(), "app.log");
 
     auto d2 = ysftp::ResolveDownloadLocalPath("/var/log/app.log", "./logs/",
                                               ysftp::DestinationKind::kAuto);
     ASSERT_TRUE(d2.ok()) << d2.status();
-    EXPECT_EQ(*d2, "logs/app.log");
+    EXPECT_EQ(std::filesystem::path(*d2).generic_string(), "logs/app.log");
 
     auto d3 = ysftp::ResolveDownloadLocalPath("/var/log/app.log", "./logs",
                                               ysftp::DestinationKind::kDirectory);
     ASSERT_TRUE(d3.ok()) << d3.status();
-    EXPECT_EQ(*d3, "logs/app.log");
+    EXPECT_EQ(std::filesystem::path(*d3).generic_string(), "logs/app.log");
 }
 
 TEST(PathUtilTest, RejectsUnsafeSourceBasenames) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -8,6 +10,15 @@
 #include "ysftp/config/defaults.h"
 
 namespace ysftp {
+
+#ifdef _WIN32
+// Matches Windows SOCKET (UINT_PTR) and libssh2_socket_t without pulling <winsock2.h> into headers.
+using SocketHandle = std::uintptr_t;
+inline constexpr SocketHandle kInvalidSocket = ~SocketHandle{0};
+#else
+using SocketHandle = int;
+inline constexpr SocketHandle kInvalidSocket = -1;
+#endif
 
 enum class IoWaitEvents {
     kRead,
@@ -21,7 +32,7 @@ struct SocketOptions {
     bool keepalive = true;
 };
 
-// RAII wrapper for a non-blocking POSIX TCP socket.
+// RAII wrapper for a non-blocking TCP socket (POSIX or Winsock2).
 class TcpSocket {
 public:
     static absl::StatusOr<TcpSocket> Connect(absl::string_view host, int port,
@@ -29,7 +40,7 @@ public:
                                              const absl::Notification* cancel = nullptr);
 
     // Waits until fd is ready for the requested I/O direction, respecting timeout and cancel.
-    static absl::Status WaitReady(int fd, IoWaitEvents events, absl::Duration timeout,
+    static absl::Status WaitReady(SocketHandle fd, IoWaitEvents events, absl::Duration timeout,
                                   const absl::Notification* cancel = nullptr);
 
     TcpSocket() = default;
@@ -41,14 +52,14 @@ public:
     TcpSocket(TcpSocket&& other) noexcept;
     TcpSocket& operator=(TcpSocket&& other) noexcept;
 
-    int fd() const { return fd_; }
-    bool is_open() const { return fd_ >= 0; }
+    SocketHandle fd() const { return fd_; }
+    bool is_open() const { return fd_ != kInvalidSocket; }
     void Close();
 
 private:
-    explicit TcpSocket(int fd) : fd_(fd) {}
+    explicit TcpSocket(SocketHandle fd) : fd_(fd) {}
 
-    int fd_ = -1;
+    SocketHandle fd_ = kInvalidSocket;
 };
 
 }  // namespace ysftp

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A **C++17** command-line SFTP client for uploading and downloading files and directories across one or more servers using a concise YAML configuration. All runtime dependencies are vendored and statically linked for single-binary distribution on **macOS** and **Linux (`musl`)**.
+A **C++17** command-line SFTP client for uploading and downloading files and directories across one or more servers using a concise YAML configuration. All runtime dependencies are vendored and statically linked for single-binary distribution on **macOS**, **Linux (`musl`)**, and **Windows (MSVC `/MT`)**.
 
 ## Features
 
@@ -11,7 +11,7 @@ A **C++17** command-line SFTP client for uploading and downloading files and dir
 - **High-throughput reliable transfer engine**: Non-blocking POSIX sockets + adaptive sliding window I/O up to 4 MiB (`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`), atomic `.ysftp.part` writes, conflict policies (`overwrite`, `skip`, `resume`, `newer`), optional streaming SHA-256 verification, live TTY progress bar, and instant `Ctrl+C` cancellation.
 - **Concurrent worker pool & retry backoff**: Multi-threaded scheduler respecting both global `--concurrency` and per-server `max_connections`, reusing SSH/SFTP sessions per worker, with exponential backoff retry (1s → 2s → 4s) on transient network failures.
 - **Multi-host broadcast & unified logging**: Target a single server (`server: web1`), a list (`servers: [web1, web2]`), or every server (`servers: all`), expand `{server}`, `{host}`, `{basename}` placeholders, and control structured logs via `--log_level` and `--log_file`.
-- **Single-binary static builds**: Semi-static on macOS (system libs only) and fully static ELF on Linux via Alpine `musl` (`make docker-musl`).
+- **Single-binary static builds**: Semi-static on macOS (system libs only), fully static ELF on Linux via Alpine `musl` (`make docker-musl`), and standalone static `/MT` executable on Windows.
 
 ## Quick Start
 
@@ -116,6 +116,15 @@ make docker-musl
 # Or cross-build linux/amd64 on Apple Silicon
 docker buildx build --platform linux/amd64 -f docker/Dockerfile.musl \
   --output type=local,dest=./dist .
+```
+
+### Static Windows Binary (MSVC `/MT`)
+
+In a Visual Studio 2022 Developer PowerShell (with Ninja):
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DYSFTP_STATIC_LINK=ON
+cmake --build build --target ysftp
 ```
 
 ## Installing GoogleTest (Optional, Unit Tests Only)

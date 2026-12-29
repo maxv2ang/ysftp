@@ -2,15 +2,15 @@
 
 #include <array>
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
-#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -85,12 +85,12 @@ absl::StatusOr<std::string> Sha256Hasher::FinalizeHex() {
 
 absl::StatusOr<std::string> ComputeFileSha256(absl::string_view path) {
     const std::string path_str(path);
-    std::FILE* fp = std::fopen(path_str.c_str(), "rb");
-    if (fp == nullptr) {
+    errno = 0;
+    std::ifstream in(PathFromUtf8(path), std::ios::binary);
+    if (!in.is_open()) {
         return absl::NotFoundError(
-            absl::StrCat("Cannot open file for SHA-256 ", path_str, ": ", std::strerror(errno)));
+            absl::StrCat("Cannot open file for SHA-256 ", path_str, ": ", FormatErrno(errno)));
     }
-    absl::Cleanup close_fp = [fp] { std::fclose(fp); };
 
     auto hasher = Sha256Hasher::Create();
     if (!hasher.ok()) {
@@ -99,17 +99,18 @@ absl::StatusOr<std::string> ComputeFileSha256(absl::string_view path) {
 
     std::vector<char> buf(std::size_t{64} * 1024);
     for (;;) {
-        const std::size_t n = std::fread(buf.data(), 1, buf.size(), fp);
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::size_t n = static_cast<std::size_t>(in.gcount());
         if (n > 0) {
             absl::Status st = hasher->Update(absl::string_view(buf.data(), n));
             if (!st.ok()) {
                 return st;
             }
         }
-        if (std::ferror(fp) != 0) {
+        if (in.bad()) {
             return absl::InternalError(absl::StrCat("Error reading file ", path_str));
         }
-        if (std::feof(fp) != 0) {
+        if (in.eof()) {
             break;
         }
     }

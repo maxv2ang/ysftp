@@ -1,16 +1,11 @@
 #include "ysftp/transfer/connection.h"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
-#include <ctime>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,6 +22,7 @@
 #include "ysftp/util/local_walk.h"
 #include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -50,21 +46,16 @@ void EnsureIoBufferCapacity(std::vector<char>* buf, std::uint64_t expected_bytes
 }
 
 void ApplyLocalModTime(const std::string& path, std::uint64_t mtime) {
-    struct timespec times[2];
-    times[0].tv_sec = static_cast<std::time_t>(mtime);
-    times[0].tv_nsec = 0;
-    times[1].tv_sec = static_cast<std::time_t>(mtime);
-    times[1].tv_nsec = 0;
-    if (::utimensat(AT_FDCWD, path.c_str(), times, 0) != 0) {
-        YSFTP_LOG_DEBUG << "Failed to preserve mtime on " << path << ": " << std::strerror(errno);
+    absl::Status st = SetLocalModTime(path, mtime);
+    if (!st.ok()) {
+        YSFTP_LOG_DEBUG << "Failed to preserve mtime on " << path << ": " << st.message();
     }
 }
 
 void ApplyLocalPermissions(const std::string& path, std::uint32_t permissions) {
-    const mode_t mode = static_cast<mode_t>(permissions & 0777U);
-    if (mode != 0 && ::chmod(path.c_str(), mode) != 0) {
-        YSFTP_LOG_DEBUG << "Failed to preserve permissions on " << path << ": "
-                        << std::strerror(errno);
+    absl::Status st = SetLocalPermissions(path, permissions);
+    if (!st.ok()) {
+        YSFTP_LOG_DEBUG << "Failed to preserve permissions on " << path << ": " << st.message();
     }
 }
 
@@ -89,14 +80,14 @@ TransferResult MakeErrorResult(absl::string_view server_name, TransferAction act
 absl::StatusOr<std::filesystem::path> ResolveDownloadLocalRoot(absl::string_view remote_root,
                                                                absl::string_view local_path) {
     if (!local_path.empty()) {
-        return std::filesystem::path(ExpandLocalTilde(local_path)).lexically_normal();
+        return PathFromUtf8(ExpandLocalTilde(local_path)).lexically_normal();
     }
     const absl::string_view base = RemoteBasename(remote_root);
     if (base.empty() || base == "/" || base == "." || base == "..") {
         return absl::InvalidArgumentError(
             absl::StrCat("Cannot infer local directory name for remote path: ", remote_root));
     }
-    return std::filesystem::path(".") / std::string(base);
+    return std::filesystem::path(".") / PathFromUtf8(base);
 }
 
 enum class RemoteEntryKind {
@@ -211,32 +202,26 @@ protected:
         result->local_path = ExpandLocalTilde(local_path_);
         result->remote_path = remote_path_;
 
-        struct stat local_st{};
-        if (::stat(result->local_path.c_str(), &local_st) != 0) {
-            const int err = errno;
-            if (err == ENOENT || err == ENOTDIR) {
-                return absl::NotFoundError(
-                    absl::StrCat("Local source file not found: ", result->local_path));
-            }
-            if (err == EACCES) {
-                return absl::PermissionDeniedError(absl::StrCat(
-                    "Cannot access local source ", result->local_path, ": ", std::strerror(err)));
-            }
-            return absl::InternalError(absl::StrCat("Cannot stat local source ", result->local_path,
-                                                    ": ", std::strerror(err)));
+        auto local_st = StatLocalPath(result->local_path);
+        if (!local_st.ok()) {
+            return local_st.status();
         }
-        if (S_ISDIR(local_st.st_mode)) {
+        if (!local_st->exists) {
+            return absl::NotFoundError(
+                absl::StrCat("Local source file not found: ", result->local_path));
+        }
+        if (local_st->is_dir) {
             return absl::InvalidArgumentError(
                 absl::StrCat("Use PutPath() for directory upload: ", result->local_path));
         }
-        if (!S_ISREG(local_st.st_mode)) {
+        if (!local_st->is_regular) {
             return absl::InvalidArgumentError(
                 absl::StrCat("Local source is not a regular file: ", result->local_path));
         }
         src_meta->exists = true;
-        src_meta->size = static_cast<std::uint64_t>(local_st.st_size);
-        src_meta->mtime = static_cast<std::uint64_t>(local_st.st_mtime);
-        const long perms = static_cast<long>(local_st.st_mode & 0777);
+        src_meta->size = local_st->size;
+        src_meta->mtime = local_st->mtime;
+        const long perms = static_cast<long>(local_st->permissions & 0777U);
         local_mode_ = perms != 0 ? perms : static_cast<long>(defaults::kDefaultRemoteFileMode);
         src_size_ = src_meta->size;
         src_mtime_ = src_meta->mtime;
@@ -330,10 +315,11 @@ protected:
 
     absl::Status OpenEndpoints(const TransferResult& result, bool is_resume, bool use_atomic,
                                std::uint64_t start_offset) override {
-        local_fp_ = std::fopen(result.local_path.c_str(), "rb");
-        if (local_fp_ == nullptr) {
+        errno = 0;
+        local_stream_.open(PathFromUtf8(result.local_path), std::ios::binary);
+        if (!local_stream_.is_open()) {
             return absl::PermissionDeniedError(absl::StrCat(
-                "Cannot open local file ", result.local_path, ": ", std::strerror(errno)));
+                "Cannot open local file ", result.local_path, ": ", FormatErrno(errno)));
         }
 
         write_target_ = use_atomic ? absl::StrCat(result.remote_path, defaults::kPartFileSuffix)
@@ -355,9 +341,9 @@ protected:
         part_created_ = use_atomic;
 
         if (is_resume) {
-            if (::fseeko(local_fp_, static_cast<off_t>(start_offset), SEEK_SET) != 0) {
-                return absl::InternalError(absl::StrCat("fseeko() failed on ", result.local_path,
-                                                        ": ", std::strerror(errno)));
+            local_stream_.seekg(static_cast<std::streamoff>(start_offset), std::ios::beg);
+            if (!local_stream_.good()) {
+                return absl::InternalError(absl::StrCat("seekg() failed on ", result.local_path));
             }
             remote_handle_.Seek(start_offset);
         }
@@ -392,11 +378,12 @@ protected:
                 buffered = pending;
 
                 const std::size_t to_read = io_buffer_->size() - buffered;
-                const std::size_t nread =
-                    std::fread(io_buffer_->data() + buffered, 1, to_read, local_fp_);
+                local_stream_.read(io_buffer_->data() + buffered,
+                                   static_cast<std::streamsize>(to_read));
+                const std::size_t nread = static_cast<std::size_t>(local_stream_.gcount());
                 buffered += nread;
                 if (nread < to_read) {
-                    if (std::ferror(local_fp_) != 0) {
+                    if (local_stream_.bad()) {
                         return absl::InternalError("Error reading local file");
                     }
                     eof = true;
@@ -471,9 +458,11 @@ protected:
 
 private:
     void CloseLocalFile() noexcept {
-        if (local_fp_ != nullptr) {
-            std::fclose(local_fp_);
-            local_fp_ = nullptr;
+        try {
+            if (local_stream_.is_open()) {
+                local_stream_.close();
+            }
+        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept cleanup path.
         }
     }
 
@@ -490,7 +479,7 @@ private:
     long local_mode_ = static_cast<long>(defaults::kDefaultRemoteFileMode);
     std::uint64_t src_size_ = 0;
     std::uint64_t src_mtime_ = 0;
-    std::FILE* local_fp_ = nullptr;
+    std::ifstream local_stream_;
     std::string write_target_;
     bool part_created_ = false;
     SftpHandle remote_handle_;
@@ -559,7 +548,8 @@ protected:
         std::error_code ec;
         const std::string expanded_local = ExpandLocalTilde(local_path_);
         const DestinationKind dst_kind =
-            (!expanded_local.empty() && std::filesystem::is_directory(expanded_local, ec) && !ec)
+            (!expanded_local.empty() &&
+             std::filesystem::is_directory(PathFromUtf8(expanded_local), ec) && !ec)
                 ? DestinationKind::kDirectory
                 : DestinationKind::kAuto;
         auto resolved_local = ResolveDownloadLocalPath(result->remote_path, local_path_, dst_kind);
@@ -568,29 +558,32 @@ protected:
         }
         result->local_path = std::move(*resolved_local);
 
-        struct stat dst_st{};
-        if (::stat(result->local_path.c_str(), &dst_st) == 0) {
-            if (S_ISDIR(dst_st.st_mode)) {
+        auto dst_st = StatLocalPath(result->local_path);
+        if (!dst_st.ok()) {
+            return dst_st.status();
+        }
+        if (dst_st->exists) {
+            if (dst_st->is_dir) {
                 return absl::FailedPreconditionError(
                     absl::StrCat("Local destination is a directory: ", result->local_path));
             }
-            if (S_ISREG(dst_st.st_mode)) {
+            if (dst_st->is_regular) {
                 dst_meta->exists = true;
-                dst_meta->size = static_cast<std::uint64_t>(dst_st.st_size);
-                dst_meta->mtime = static_cast<std::uint64_t>(dst_st.st_mtime);
+                dst_meta->size = dst_st->size;
+                dst_meta->mtime = dst_st->mtime;
             }
         }
         return absl::OkStatus();
     }
 
     absl::Status EnsureParentDirectory(const TransferResult& result) override {
-        const std::filesystem::path parent = std::filesystem::path(result.local_path).parent_path();
+        const std::filesystem::path parent = PathFromUtf8(result.local_path).parent_path();
         if (!parent.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(parent, ec);
             if (ec) {
                 return absl::PermissionDeniedError(absl::StrCat(
-                    "Cannot create local directory ", parent.string(), ": ", ec.message()));
+                    "Cannot create local directory ", PathToUtf8(parent), ": ", ec.message()));
             }
         }
         return absl::OkStatus();
@@ -607,18 +600,22 @@ protected:
         write_target_ = use_atomic ? absl::StrCat(result.local_path, defaults::kPartFileSuffix)
                                    : result.local_path;
 
-        local_fp_ = std::fopen(write_target_.c_str(), is_resume ? "r+b" : "wb");
-        if (local_fp_ == nullptr) {
+        const std::ios::openmode open_mode =
+            is_resume ? (std::ios::binary | std::ios::in | std::ios::out)
+                      : (std::ios::binary | std::ios::out | std::ios::trunc);
+        errno = 0;
+        local_stream_.open(PathFromUtf8(write_target_), open_mode);
+        if (!local_stream_.is_open()) {
             return absl::PermissionDeniedError(absl::StrCat(
-                "Cannot open local file ", write_target_, " for writing: ", std::strerror(errno)));
+                "Cannot open local file ", write_target_, " for writing: ", FormatErrno(errno)));
         }
         part_created_ = use_atomic;
 
         start_offset_ = is_resume ? start_offset : 0;
         if (is_resume) {
-            if (::fseeko(local_fp_, static_cast<off_t>(start_offset), SEEK_SET) != 0) {
-                return absl::InternalError(
-                    absl::StrCat("fseeko() failed on ", write_target_, ": ", std::strerror(errno)));
+            local_stream_.seekp(static_cast<std::streamoff>(start_offset), std::ios::beg);
+            if (!local_stream_.good()) {
+                return absl::InternalError(absl::StrCat("seekp() failed on ", write_target_));
             }
             remote_handle_.Seek(start_offset);
         }
@@ -660,10 +657,11 @@ protected:
                 break;  // EOF.
             }
 
-            const std::size_t nwritten = std::fwrite(io_buffer_->data(), 1, *nread, local_fp_);
-            if (nwritten != *nread) {
+            errno = 0;
+            local_stream_.write(io_buffer_->data(), static_cast<std::streamsize>(*nread));
+            if (!local_stream_.good()) {
                 return absl::InternalError(absl::StrCat("Failed writing local file ", write_target_,
-                                                        ": ", std::strerror(errno)));
+                                                        ": ", FormatErrno(errno)));
             }
 
             absl::Status obs_st = observer.OnChunk(absl::string_view(io_buffer_->data(), *nread));
@@ -677,15 +675,17 @@ protected:
     }
 
     absl::Status Finalize(const TransferResult& result, bool use_atomic) override {
-        if (std::fflush(local_fp_) != 0) {
+        errno = 0;
+        local_stream_.flush();
+        if (!local_stream_.good()) {
             return absl::InternalError(absl::StrCat("Failed flushing local file ", write_target_,
-                                                    ": ", std::strerror(errno)));
+                                                    ": ", FormatErrno(errno)));
         }
-        const int close_rc = std::fclose(local_fp_);
-        local_fp_ = nullptr;
-        if (close_rc != 0) {
+        errno = 0;
+        local_stream_.close();
+        if (local_stream_.fail()) {
             return absl::InternalError(absl::StrCat("Failed closing local file ", write_target_,
-                                                    ": ", std::strerror(errno)));
+                                                    ": ", FormatErrno(errno)));
         }
 
         if (options_.preserve_mode && remote_attrs_.has_permissions) {
@@ -702,11 +702,9 @@ protected:
         }
 
         if (use_atomic) {
-            std::error_code ec;
-            std::filesystem::rename(write_target_, result.local_path, ec);
-            if (ec) {
-                return absl::InternalError(absl::StrCat("Failed renaming ", write_target_, " -> ",
-                                                        result.local_path, ": ", ec.message()));
+            absl::Status rename_st = AtomicReplaceLocalFile(write_target_, result.local_path);
+            if (!rename_st.ok()) {
+                return rename_st;
             }
         }
         part_created_ = false;
@@ -716,12 +714,14 @@ protected:
     void CleanupOnFailure(bool use_atomic,
                           const absl::Status& /*failure_status*/) noexcept override {
         remote_handle_.Close().IgnoreError();
-        if (local_fp_ != nullptr) {
-            std::fclose(local_fp_);
-            local_fp_ = nullptr;
+        try {
+            if (local_stream_.is_open()) {
+                local_stream_.close();
+            }
+        } catch (...) {  // NOLINT(bugprone-empty-catch): noexcept cleanup path.
         }
         if (use_atomic && part_created_) {
-            (void)::unlink(write_target_.c_str());
+            RemoveLocalFileNoexcept(write_target_);
         }
         part_created_ = false;
     }
@@ -740,7 +740,7 @@ private:
 
     FileAttributes remote_attrs_;
     std::uint64_t start_offset_ = 0;
-    std::FILE* local_fp_ = nullptr;
+    std::fstream local_stream_;
     std::string write_target_;
     bool part_created_ = false;
     SftpHandle remote_handle_;
@@ -856,7 +856,7 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
     const absl::Time start = absl::Now();
     const std::string expanded_local = ExpandLocalTilde(local_path);
     std::error_code ec;
-    const bool is_dir = std::filesystem::is_directory(expanded_local, ec) && !ec;
+    const bool is_dir = std::filesystem::is_directory(PathFromUtf8(expanded_local), ec) && !ec;
     if (!is_dir) {
         return {PutFile(local_path, remote_path, options)};
     }
@@ -897,7 +897,7 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
     walk_opts.follow_symlinks = options.follow_symlinks;
     walk_opts.cancel = cancel_;
 
-    const LocalWalkResult walk = WalkLocalDirectory(expanded_local, walk_opts);
+    const LocalWalkResult walk = WalkLocalDirectory(PathFromUtf8(expanded_local), walk_opts);
 
     TransferOptions file_opts = options;
     file_opts.remote_is_exact_file = true;
@@ -905,8 +905,8 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
     std::vector<TransferResult> results;
     results.reserve(walk.errors.size() + walk.entries.size());
     for (const LocalWalkError& err : walk.errors) {
-        results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload, err.path.string(),
-                                          remote_root, err.status, start));
+        results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload,
+                                          PathToUtf8(err.path), remote_root, err.status, start));
     }
     if (walk.cancelled) {
         results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload, expanded_local,
@@ -916,10 +916,11 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
     }
 
     for (const LocalWalkEntry& entry : walk.entries) {
+        const std::string entry_local = PathToUtf8(entry.full_path);
         if (cancel_ != nullptr && cancel_->HasBeenNotified()) {
-            results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload,
-                                              entry.full_path.string(), remote_root,
-                                              absl::CancelledError("Upload cancelled"), start));
+            results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload, entry_local,
+                                              remote_root, absl::CancelledError("Upload cancelled"),
+                                              start));
             break;
         }
 
@@ -930,8 +931,8 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
                 if (!mk_st.ok()) {
                     const bool broken = IsTransportBroken(mk_st);
                     results.push_back(MakeErrorResult(server_.name, TransferAction::kUpload,
-                                                      entry.full_path.string(), empty_remote,
-                                                      std::move(mk_st), start));
+                                                      entry_local, empty_remote, std::move(mk_st),
+                                                      start));
                     if (broken) {
                         Close();
                         break;
@@ -942,7 +943,7 @@ std::vector<TransferResult> SftpConnection::PutPath(absl::string_view local_path
         }
 
         const std::string dst_file = JoinRemotePath(remote_root, entry.rel_posix);
-        TransferResult file_res = PutFile(entry.full_path.string(), dst_file, file_opts);
+        TransferResult file_res = PutFile(entry_local, dst_file, file_opts);
         const bool broken = IsTransportBroken(file_res.status);
         results.push_back(std::move(file_res));
         if (broken) {
@@ -1070,10 +1071,11 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
                 queue.push_back(PendingRemoteDir{std::move(resolved.child_remote),
                                                  std::move(resolved.rel_posix)});
             } else if (resolved.kind == RemoteEntryKind::kRegularFile) {
-                const std::filesystem::path dst_file = local_root / resolved.rel_posix;
+                const std::filesystem::path dst_file =
+                    local_root / PathFromUtf8(resolved.rel_posix);
                 DownloadFileTransfer transfer(this, &ssh_, &sftp_, &remote_home_, cancel_,
-                                              &io_buffer_, resolved.child_remote, dst_file.string(),
-                                              options, &resolved.attrs);
+                                              &io_buffer_, resolved.child_remote,
+                                              PathToUtf8(dst_file), options, &resolved.attrs);
                 TransferResult file_res =
                     transfer.Execute(server_.name, TransferAction::kDownload, options);
                 const bool broken = IsTransportBroken(file_res.status);
@@ -1088,15 +1090,15 @@ std::vector<TransferResult> SftpConnection::GetPath(absl::string_view remote_pat
 
         if (!transport_aborted && !has_children && !current.rel_posix.empty() &&
             options.include.empty() && defaults::kAutoCreateDirs) {
-            const std::filesystem::path empty_local = local_root / current.rel_posix;
+            const std::filesystem::path empty_local = local_root / PathFromUtf8(current.rel_posix);
             std::filesystem::create_directories(empty_local, ec);
             if (ec) {
-                results.push_back(MakeErrorResult(server_.name, TransferAction::kDownload,
-                                                  empty_local.string(), current.remote_dir,
-                                                  absl::PermissionDeniedError(absl::StrCat(
-                                                      "Cannot create local directory ",
-                                                      empty_local.string(), ": ", ec.message())),
-                                                  start));
+                const std::string empty_str = PathToUtf8(empty_local);
+                results.push_back(MakeErrorResult(
+                    server_.name, TransferAction::kDownload, empty_str, current.remote_dir,
+                    absl::PermissionDeniedError(absl::StrCat("Cannot create local directory ",
+                                                             empty_str, ": ", ec.message())),
+                    start));
                 ec.clear();
             }
         }

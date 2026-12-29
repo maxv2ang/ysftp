@@ -8,6 +8,7 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "ysftp/util/platform.h"
 
 namespace {
 
@@ -46,7 +47,7 @@ TEST(ChecksumTest, ComputesFileSha256) {
         out << "abc";
     }
 
-    auto digest = ysftp::ComputeFileSha256(tmp_file.string());
+    auto digest = ysftp::ComputeFileSha256(ysftp::PathToUtf8(tmp_file));
     ASSERT_TRUE(digest.ok()) << digest.status();
     EXPECT_EQ(*digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }

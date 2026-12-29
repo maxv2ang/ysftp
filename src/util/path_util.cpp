@@ -1,6 +1,5 @@
 #include "ysftp/util/path_util.h"
 
-#include <cstdlib>
 #include <filesystem>
 #include <vector>
 
@@ -10,14 +9,36 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
 namespace {
 
+bool IsPathSep(char c) {
+    return c == '/' || c == '\\';
+}
+
 bool IsSafeFilename(absl::string_view name) {
-    return !name.empty() && name != "/" && name != "." && name != ".." &&
-           !absl::StrContains(name, '/');
+    return !name.empty() && name != "/" && name != "\\" && name != "." && name != ".." &&
+           !absl::StrContains(name, '/') && !absl::StrContains(name, '\\') &&
+           !(name.size() == 2 && name[1] == ':');
+}
+
+absl::string_view LocalBasename(absl::string_view path) {
+    while (path.size() > 1 && IsPathSep(path.back())) {
+        // Keep root separator on "C:\" or "/".
+        if (path.size() == 3 && path[1] == ':') {
+            break;
+        }
+        path.remove_suffix(1);
+    }
+    if (path.empty() || path == "/" || path == "\\" ||
+        (path.size() == 3 && path[1] == ':' && IsPathSep(path[2]))) {
+        return "";
+    }
+    const std::size_t pos = path.find_last_of("/\\");
+    return pos == absl::string_view::npos ? path : path.substr(pos + 1);
 }
 
 }  // namespace
@@ -26,35 +47,37 @@ std::string ExpandLocalTilde(absl::string_view path) {
     if (path.empty() || path[0] != '~') {
         return std::string(path);
     }
-    if (path.size() > 1 && path[1] != '/') {
+    if (path.size() > 1 && !IsPathSep(path[1])) {
         return std::string(path);
     }
-    const char* home = std::getenv("HOME");
-    if (home == nullptr || home[0] == '\0') {
+    const std::string home = GetHomeDirectory();
+    if (home.empty()) {
         return std::string(path);
     }
     absl::string_view home_sv(home);
-    while (home_sv.size() > 1 && home_sv.back() == '/') {
+    while (home_sv.size() > 1 && IsPathSep(home_sv.back())) {
+        if (home_sv.size() == 3 && home_sv[1] == ':') {
+            break;
+        }
         home_sv.remove_suffix(1);
     }
     if (path.size() == 1) {
         return std::string(home_sv);
     }
+    if (!home_sv.empty() && IsPathSep(home_sv.back())) {
+        return absl::StrCat(home_sv, path.substr(2));
+    }
     return absl::StrCat(home_sv, path.substr(1));
 }
 
 std::string InferLocalDirFallbackName(absl::string_view expanded_local) {
-    absl::string_view trimmed = expanded_local;
-    while (trimmed.size() > 1 && trimmed.back() == '/') {
-        trimmed.remove_suffix(1);
-    }
-    std::string name = std::filesystem::path(std::string(trimmed)).filename().string();
+    std::string name(LocalBasename(expanded_local));
     if (name.empty() || name == "." || name == "..") {
         std::error_code ec;
         const std::filesystem::path canon =
-            std::filesystem::weakly_canonical(std::string(expanded_local), ec);
+            std::filesystem::weakly_canonical(PathFromUtf8(expanded_local), ec);
         if (!ec) {
-            name = canon.filename().string();
+            name = PathToUtf8(canon.filename());
         }
     }
     if (!IsSafeFilename(name)) {
@@ -169,12 +192,7 @@ absl::StatusOr<std::string> ResolveUploadRemotePath(absl::string_view local_src,
                                                     absl::string_view remote_dst,
                                                     absl::string_view remote_home,
                                                     DestinationKind dst_kind) {
-    absl::string_view trimmed_src = local_src;
-    while (trimmed_src.size() > 1 && trimmed_src.back() == '/') {
-        trimmed_src.remove_suffix(1);
-    }
-    const std::string filename =
-        std::filesystem::path(std::string(trimmed_src)).filename().string();
+    const absl::string_view filename = LocalBasename(local_src);
     if (!IsSafeFilename(filename)) {
         return absl::InvalidArgumentError(
             absl::StrCat("Invalid local source filename in path: ", local_src));
@@ -211,15 +229,15 @@ absl::StatusOr<std::string> ResolveDownloadLocalPath(absl::string_view remote_sr
     }
 
     if (local_dst.empty()) {
-        return (std::filesystem::path(".") / std::string(filename)).lexically_normal().string();
+        return PathToUtf8((std::filesystem::path(".") / PathFromUtf8(filename)).lexically_normal());
     }
 
-    const bool ends_with_slash = local_dst.back() == '/';
-    std::filesystem::path dst_path(ExpandLocalTilde(local_dst));
-    if (dst_kind == DestinationKind::kDirectory || ends_with_slash) {
-        dst_path /= std::string(filename);
+    const bool ends_with_sep = IsPathSep(local_dst.back());
+    std::filesystem::path dst_path = PathFromUtf8(ExpandLocalTilde(local_dst));
+    if (dst_kind == DestinationKind::kDirectory || ends_with_sep) {
+        dst_path /= PathFromUtf8(filename);
     }
-    return dst_path.lexically_normal().string();
+    return PathToUtf8(dst_path.lexically_normal());
 }
 
 }  // namespace ysftp

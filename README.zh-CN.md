@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-基于 **C++17** 的命令行 SFTP 文件/目录上传与下载工具，采用极简多服务器 YAML 配置，将全部运行期依赖静态链接进单一可执行文件，面向 **macOS** 与 **Linux（支持 `musl` 全静态跨发行版分发）**。
+基于 **C++17** 的命令行 SFTP 文件/目录上传与下载工具，采用极简多服务器 YAML 配置，将全部运行期依赖静态链接进单一可执行文件，面向 **macOS**、**Linux（支持 `musl` 全静态跨发行版分发）** 与 **Windows（MSVC `/MT` 静态单文件）**。
 
 ## 核心特性
 
@@ -11,7 +11,7 @@
 - **高吞吐与高可靠传输引擎**：非阻塞 POSIX Socket + 最高 4 MiB 自适应滑动窗口 I/O（`libssh2` + `LibreSSL` Ed25519/AES-GCM + `zlib`），支持 `.ysftp.part` 原子写、冲突策略（`overwrite` / `skip` / `resume` / `newer`）、流式 SHA-256 校验、TTY 实时进度条与 `Ctrl+C` 优雅退出。
 - **多线程并发调度与指数退避重试**：受全局 `--concurrency` 和单服 `max_connections` 双重限流，Worker 复用 SSH/SFTP 会话；网络抖动/超时自动按 1s → 2s → 4s 指数退避重连重试，认证/权限/不存在等错误快速失败不空转。
 - **多机广播与统一日志系统**：支持单机（`server: web1`）、列表（`servers: [web1, web2]`）与全量（`servers: all`）广播，支持 `{server}`、`{host}`、`{basename}` 占位符，以及 `--log_level` / `--log_file` 统一结构化日志。
-- **单文件静态构建**：macOS 仅依赖系统自带库，Linux 可通过 Alpine `musl` Docker 一键编出零动态库依赖的纯静态 ELF 单文件（`make docker-musl`）。
+- **单文件静态构建**：macOS 仅依赖系统自带库，Linux 可通过 Alpine `musl` Docker 一键编出纯静态 ELF 单文件（`make docker-musl`），Windows 通过 MSVC `/MT` 产出无第三方 DLL 依赖的独立 `.exe`。
 
 ## 快速上手
 
@@ -116,6 +116,15 @@ make docker-musl
 # 或在 Apple Silicon macOS 上交叉构建 linux/amd64
 docker buildx build --platform linux/amd64 -f docker/Dockerfile.musl \
   --output type=local,dest=./dist .
+```
+
+### Windows 静态单文件构建（MSVC `/MT`）
+
+在 Visual Studio 2022 Developer PowerShell（含 Ninja）中执行：
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DYSFTP_STATIC_LINK=ON
+cmake --build build --target ysftp
 ```
 
 ## 安装 GoogleTest（仅运行单元测试时需要）

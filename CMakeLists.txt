@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(ysftp VERSION 0.1.0 LANGUAGES C CXX ASM)
+if(POLICY CMP0091)
+  cmake_policy(SET CMP0091 NEW)
+endif()
+
+project(ysftp VERSION 0.1.0 LANGUAGES C CXX)
+
+if(NOT MSVC)
+  enable_language(ASM)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,16 +19,24 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
 endif()
 
-option(YSFTP_BUILD_TESTS "Build unit tests (requires system GoogleTest)" OFF)
-option(YSFTP_STATIC_LINK "Enable full static linking (for Linux musl builds)" OFF)
+option(YSFTP_BUILD_TESTS "Build unit tests (requires GoogleTest)" OFF)
+option(YSFTP_FETCH_GTEST "Fetch GoogleTest via FetchContent if not installed locally" OFF)
+option(YSFTP_STATIC_LINK "Enable full static linking (Linux musl / Windows MSVC /MT)" OFF)
 option(YSFTP_WARNINGS_AS_ERRORS "Treat compiler warnings as errors for ysftp targets" OFF)
 option(YSFTP_ENABLE_LTO "Enable Link-Time Optimization (IPO/LTO) for Release builds" OFF)
 set(YSFTP_SANITIZER "OFF" CACHE STRING "Sanitizer mode: OFF, ASAN_UBSAN, or TSAN")
 set_property(CACHE YSFTP_SANITIZER PROPERTY STRINGS "OFF" "ASAN_UBSAN" "TSAN")
 
+# On MSVC, align the C/C++ runtime library across all vendored libraries and ysftp targets.
+if(MSVC AND YSFTP_STATIC_LINK)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "" FORCE)
+  set(USE_STATIC_MSVC_RUNTIMES ON CACHE BOOL "" FORCE)
+  set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+endif()
+
 # Enable PIC/PIE for normal builds (Linux ASLR + shared-safe static libs);
-# skip forced PIC for pure -static musl builds to preserve maximum old-kernel compatibility.
-if(NOT YSFTP_STATIC_LINK)
+# skip forced PIC for pure -static musl builds or Windows PE binaries.
+if(NOT YSFTP_STATIC_LINK AND NOT WIN32)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -47,37 +63,58 @@ endif()
 include(cmake/ThirdParty.cmake)
 
 function(ysftp_apply_target_options target_name)
-  target_compile_options(${target_name} PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    -Wshadow
-    -Wnon-virtual-dtor
-    -Woverloaded-virtual
-    -Wformat=2
-    -Wimplicit-fallthrough
-    -Wnull-dereference
-    -Wundef
-    -Wdouble-promotion
-    -fstack-protector-strong
-    -ffunction-sections
-    -fdata-sections
-  )
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(${target_name} PRIVATE -Wthread-safety)
-  endif()
-  if(YSFTP_WARNINGS_AS_ERRORS)
-    target_compile_options(${target_name} PRIVATE -Werror)
-  endif()
-  if(YSFTP_SANITIZER STREQUAL "OFF")
+  if(MSVC)
     target_compile_options(${target_name} PRIVATE
-      $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-D_FORTIFY_SOURCE=2>
+      /W4
+      /external:anglebrackets
+      /external:W0
+      /utf-8
+      /permissive-
+      /Zc:__cplusplus
+      /guard:cf
     )
+    if(YSFTP_WARNINGS_AS_ERRORS)
+      target_compile_options(${target_name} PRIVATE /WX)
+    endif()
+  else()
+    target_compile_options(${target_name} PRIVATE
+      -Wall
+      -Wextra
+      -Wpedantic
+      -Wshadow
+      -Wnon-virtual-dtor
+      -Woverloaded-virtual
+      -Wformat=2
+      -Wimplicit-fallthrough
+      -Wnull-dereference
+      -Wundef
+      -Wdouble-promotion
+      -fstack-protector-strong
+      -ffunction-sections
+      -fdata-sections
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      target_compile_options(${target_name} PRIVATE -Wthread-safety)
+    endif()
+    if(YSFTP_WARNINGS_AS_ERRORS)
+      target_compile_options(${target_name} PRIVATE -Werror)
+    endif()
+    if(YSFTP_SANITIZER STREQUAL "OFF")
+      target_compile_options(${target_name} PRIVATE
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-D_FORTIFY_SOURCE=2>
+      )
+    endif()
   endif()
 endfunction()
 
 function(ysftp_apply_executable_link_options target_name)
-  if(APPLE)
+  if(MSVC)
+    target_link_options(${target_name} PRIVATE
+      /GUARD:CF
+      $<$<NOT:$<CONFIG:Debug>>:/OPT:REF>
+      $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>
+    )
+  elseif(APPLE)
     target_link_options(${target_name} PRIVATE -Wl,-dead_strip)
   else()
     target_link_options(${target_name} PRIVATE
@@ -113,6 +150,7 @@ add_library(ysftp_core STATIC
   src/util/local_walk.cpp
   src/util/logger.cpp
   src/util/path_util.cpp
+  src/util/platform.cpp
   src/util/signal_handler.cpp
   src/version.cpp
 )
@@ -154,6 +192,23 @@ target_link_libraries(ysftp_core
     absl::time
 )
 
+if(WIN32)
+  target_compile_definitions(ysftp_core
+    PUBLIC
+      WIN32_LEAN_AND_MEAN
+      NOMINMAX
+      _CRT_SECURE_NO_WARNINGS
+      _WIN32_WINNT=0x0A00
+  )
+  target_link_libraries(ysftp_core
+    PUBLIC
+      ws2_32
+      bcrypt
+      crypt32
+      ntdll
+  )
+endif()
+
 # ------------------------------------------------------------------------------
 # CLI executable
 # ------------------------------------------------------------------------------
@@ -180,6 +235,9 @@ if(YSFTP_STATIC_LINK)
   if(APPLE)
     message(WARNING "macOS does not support full -static linking against libSystem; "
                     "all third-party dependencies are already linked statically.")
+  elseif(WIN32)
+    # Windows static binary uses MSVC /MT runtime configured at top-level; system DLLs
+    # (kernel32, ws2_32, bcrypt, crypt32, ntdll) are part of the OS.
   else()
     # Full static ELF on Linux/musl + raise default thread stack to 2 MiB (musl default is 128 KiB).
     target_link_options(ysftp PRIVATE
@@ -194,7 +252,21 @@ endif()
 # ------------------------------------------------------------------------------
 if(YSFTP_BUILD_TESTS)
   enable_testing()
-  find_package(GTest REQUIRED)
+  if(YSFTP_FETCH_GTEST)
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+      include(FetchContent)
+      set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+      FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      )
+      FetchContent_MakeAvailable(googletest)
+    endif()
+  else()
+    find_package(GTest REQUIRED)
+  endif()
 
   add_executable(ysftp_tests
     tests/auth_chain_test.cpp

@@ -1,5 +1,9 @@
 #include "ysftp/net/tcp_socket.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -8,11 +12,14 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <type_traits>
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
@@ -24,34 +31,135 @@ namespace {
 
 constexpr int kCancelPollSliceMs = 100;
 
-absl::Status SetNonBlockingAndCloexec(int fd) {
-    const int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return absl::InternalError(absl::StrCat("fcntl(F_GETFL) failed: ", std::strerror(errno)));
-    }
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-        return absl::InternalError(absl::StrCat("fcntl(F_SETFL) failed: ", std::strerror(errno)));
-    }
-    const int fd_flags = fcntl(fd, F_GETFD, 0);
-    if (fd_flags >= 0) {
-        (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+#ifdef _WIN32
+
+static_assert(std::is_same_v<SocketHandle, SOCKET>, "SocketHandle must match Windows SOCKET");
+static_assert(kInvalidSocket == INVALID_SOCKET, "kInvalidSocket must match INVALID_SOCKET");
+
+std::once_flag g_wsa_init_once;
+int g_wsa_init_rc = 0;
+
+absl::Status EnsureSocketsInitialized() {
+    std::call_once(g_wsa_init_once, [] {
+        WSADATA wsa{};
+        g_wsa_init_rc = ::WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+    if (g_wsa_init_rc != 0) {
+        return absl::InternalError(absl::StrCat("WSAStartup() failed with error ", g_wsa_init_rc));
     }
     return absl::OkStatus();
 }
 
-void ApplySocketOptions(int fd, const SocketOptions& options) {
+int LastSocketError() {
+    return ::WSAGetLastError();
+}
+
+std::string FormatSocketError(int err) {
+    return absl::StrCat("WSA error ", err);
+}
+
+std::string FormatGaiError(int gai_rc) {
+    return absl::StrCat("WSA getaddrinfo error ", gai_rc);
+}
+
+bool IsConnectInProgress(int err) {
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
+}
+
+bool IsInterruptedError(int err) {
+    return err == WSAEINTR;
+}
+
+void CloseSocketHandle(SocketHandle fd) {
+    ::closesocket(fd);
+}
+
+absl::Status SetNonBlocking(SocketHandle fd) {
+    u_long mode = 1;
+    if (::ioctlsocket(fd, FIONBIO, &mode) != 0) {
+        return absl::InternalError(
+            absl::StrCat("ioctlsocket(FIONBIO) failed: ", FormatSocketError(LastSocketError())));
+    }
+    return absl::OkStatus();
+}
+
+int PollSocket(WSAPOLLFD* pfd, int timeout_ms) {
+    return ::WSAPoll(pfd, 1, timeout_ms);
+}
+
+using PollFd = WSAPOLLFD;
+using SockLen = int;
+
+#else
+
+absl::Status EnsureSocketsInitialized() {
+    return absl::OkStatus();
+}
+
+int LastSocketError() {
+    return errno;
+}
+
+std::string FormatSocketError(int err) {
+    return std::strerror(err);
+}
+
+std::string FormatGaiError(int gai_rc) {
+    return ::gai_strerror(gai_rc);
+}
+
+bool IsConnectInProgress(int err) {
+    return err == EINPROGRESS;
+}
+
+bool IsInterruptedError(int err) {
+    return err == EINTR;
+}
+
+void CloseSocketHandle(SocketHandle fd) {
+    ::close(fd);
+}
+
+absl::Status SetNonBlocking(SocketHandle fd) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return absl::InternalError(absl::StrCat("fcntl(F_GETFL) failed: ", std::strerror(errno)));
+    }
+    if (::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return absl::InternalError(absl::StrCat("fcntl(F_SETFL) failed: ", std::strerror(errno)));
+    }
+    const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+    if (fd_flags >= 0) {
+        (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+    return absl::OkStatus();
+}
+
+int PollSocket(struct pollfd* pfd, int timeout_ms) {
+    return ::poll(pfd, 1, timeout_ms);
+}
+
+using PollFd = struct pollfd;
+using SockLen = socklen_t;
+
+#endif
+
+void ApplySocketOptions(SocketHandle fd, const SocketOptions& options) {
     if (options.tcp_nodelay) {
         const int one = 1;
-        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one),
+                           sizeof(one));
     }
     if (options.keepalive) {
         const int one = 1;
-        (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one),
+                           sizeof(one));
     }
 #ifdef SO_NOSIGPIPE
     {
         const int one = 1;
-        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&one),
+                           sizeof(one));
     }
 #endif
 }
@@ -63,28 +171,28 @@ TcpSocket::~TcpSocket() {
 }
 
 TcpSocket::TcpSocket(TcpSocket&& other) noexcept : fd_(other.fd_) {
-    other.fd_ = -1;
+    other.fd_ = kInvalidSocket;
 }
 
 TcpSocket& TcpSocket::operator=(TcpSocket&& other) noexcept {
     if (this != &other) {
         Close();
         fd_ = other.fd_;
-        other.fd_ = -1;
+        other.fd_ = kInvalidSocket;
     }
     return *this;
 }
 
 void TcpSocket::Close() {
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
+    if (fd_ != kInvalidSocket) {
+        CloseSocketHandle(fd_);
+        fd_ = kInvalidSocket;
     }
 }
 
-absl::Status TcpSocket::WaitReady(int fd, IoWaitEvents events, absl::Duration timeout,
+absl::Status TcpSocket::WaitReady(SocketHandle fd, IoWaitEvents events, absl::Duration timeout,
                                   const absl::Notification* cancel) {
-    if (fd < 0) {
+    if (fd == kInvalidSocket) {
         return absl::FailedPreconditionError("Socket is not open");
     }
 
@@ -108,22 +216,22 @@ absl::Status TcpSocket::WaitReady(int fd, IoWaitEvents events, absl::Duration ti
             wait_ms = std::min(wait_ms, kCancelPollSliceMs);
         }
 
-        struct pollfd pfd{};
+        PollFd pfd{};
         pfd.fd = fd;
         pfd.events = 0;
         switch (events) {
             case IoWaitEvents::kRead:
-                pfd.events = POLLIN;
+                pfd.events = static_cast<decltype(pfd.events)>(POLLIN);
                 break;
             case IoWaitEvents::kWrite:
-                pfd.events = POLLOUT;
+                pfd.events = static_cast<decltype(pfd.events)>(POLLOUT);
                 break;
             case IoWaitEvents::kReadWrite:
-                pfd.events = POLLIN | POLLOUT;
+                pfd.events = static_cast<decltype(pfd.events)>(POLLIN | POLLOUT);
                 break;
         }
 
-        const int rc = ::poll(&pfd, 1, wait_ms);
+        const int rc = PollSocket(&pfd, wait_ms);
         if (rc > 0) {
             if ((pfd.revents & POLLNVAL) != 0) {
                 return absl::InternalError("Invalid socket descriptor in poll()");
@@ -131,10 +239,11 @@ absl::Status TcpSocket::WaitReady(int fd, IoWaitEvents events, absl::Duration ti
             return absl::OkStatus();
         }
         if (rc < 0) {
-            if (errno == EINTR) {
+            const int err = LastSocketError();
+            if (IsInterruptedError(err)) {
                 continue;
             }
-            return absl::UnavailableError(absl::StrCat("poll() failed: ", std::strerror(errno)));
+            return absl::UnavailableError(absl::StrCat("poll() failed: ", FormatSocketError(err)));
         }
     }
 }
@@ -144,6 +253,11 @@ absl::StatusOr<TcpSocket> TcpSocket::Connect(absl::string_view host, int port,
                                              const absl::Notification* cancel) {
     if (host.empty() || port <= 0 || port > 65535) {
         return absl::InvalidArgumentError(absl::StrCat("Invalid TCP target ", host, ":", port));
+    }
+
+    absl::Status init_st = EnsureSocketsInitialized();
+    if (!init_st.ok()) {
+        return init_st;
     }
 
     struct addrinfo hints{};
@@ -158,7 +272,7 @@ absl::StatusOr<TcpSocket> TcpSocket::Connect(absl::string_view host, int port,
     const int gai_rc = ::getaddrinfo(host_str.c_str(), port_str.c_str(), &hints, &res);
     if (gai_rc != 0 || res == nullptr) {
         return absl::UnavailableError(absl::StrCat("DNS resolution failed for ", host, ":", port,
-                                                   ": ", gai_strerror(gai_rc)));
+                                                   ": ", FormatGaiError(gai_rc)));
     }
     absl::Cleanup free_res = [res] { ::freeaddrinfo(res); };
 
@@ -177,28 +291,29 @@ absl::StatusOr<TcpSocket> TcpSocket::Connect(absl::string_view host, int port,
                 absl::StrCat("Timed out connecting to ", host, ":", port));
         }
 
-        const int fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0) {
-            last_error =
-                absl::UnavailableError(absl::StrCat("socket() failed: ", std::strerror(errno)));
+        const SocketHandle fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd == kInvalidSocket) {
+            last_error = absl::UnavailableError(
+                absl::StrCat("socket() failed: ", FormatSocketError(LastSocketError())));
             continue;
         }
         TcpSocket sock(fd);
 
-        absl::Status nb_status = SetNonBlockingAndCloexec(sock.fd());
+        absl::Status nb_status = SetNonBlocking(sock.fd());
         if (!nb_status.ok()) {
             last_error = nb_status;
             continue;
         }
         ApplySocketOptions(sock.fd(), options);
 
-        const int rc = ::connect(sock.fd(), rp->ai_addr, rp->ai_addrlen);
+        const int rc = ::connect(sock.fd(), rp->ai_addr, static_cast<SockLen>(rp->ai_addrlen));
         if (rc == 0) {
             return sock;
         }
-        if (errno != EINPROGRESS) {
-            last_error = absl::UnavailableError(
-                absl::StrCat("connect() to ", host, ":", port, " failed: ", std::strerror(errno)));
+        const int conn_err = LastSocketError();
+        if (!IsConnectInProgress(conn_err)) {
+            last_error = absl::UnavailableError(absl::StrCat(
+                "connect() to ", host, ":", port, " failed: ", FormatSocketError(conn_err)));
             continue;
         }
 
@@ -212,15 +327,16 @@ absl::StatusOr<TcpSocket> TcpSocket::Connect(absl::string_view host, int port,
         }
 
         int so_error = 0;
-        socklen_t so_len = sizeof(so_error);
-        if (::getsockopt(sock.fd(), SOL_SOCKET, SO_ERROR, &so_error, &so_len) < 0) {
-            last_error = absl::UnavailableError(
-                absl::StrCat("getsockopt(SO_ERROR) failed: ", std::strerror(errno)));
+        SockLen so_len = sizeof(so_error);
+        if (::getsockopt(sock.fd(), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error),
+                         &so_len) < 0) {
+            last_error = absl::UnavailableError(absl::StrCat("getsockopt(SO_ERROR) failed: ",
+                                                             FormatSocketError(LastSocketError())));
             continue;
         }
         if (so_error != 0) {
-            last_error = absl::UnavailableError(absl::StrCat("connect() to ", host, ":", port,
-                                                             " failed: ", std::strerror(so_error)));
+            last_error = absl::UnavailableError(absl::StrCat(
+                "connect() to ", host, ":", port, " failed: ", FormatSocketError(so_error)));
             continue;
         }
 

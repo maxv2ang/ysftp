@@ -1,13 +1,12 @@
 #include "ysftp/transfer/progress.h"
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <string>
 
 #include "absl/strings/str_format.h"
 #include "absl/time/clock.h"
 #include "ysftp/util/logger.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -73,7 +72,7 @@ std::string FormatProgressLine(absl::string_view label, std::uint64_t transferre
 }
 
 ProgressReporter::ProgressReporter(bool enabled)
-    : enabled_(enabled), is_tty_(enabled && ::isatty(STDERR_FILENO) != 0) {}
+    : enabled_(enabled), is_tty_(enabled && IsStderrTty()) {}
 
 void ProgressReporter::BeginItem(absl::string_view label, std::uint64_t total_bytes,
                                  std::uint64_t initial_offset) {

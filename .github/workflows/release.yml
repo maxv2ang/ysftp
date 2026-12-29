@@ -83,10 +83,39 @@ jobs:
           name: ysftp-macos-arm64
           path: dist/ysftp-macos-arm64
 
+  build-windows:
+    name: windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build static Windows release binary
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DYSFTP_STATIC_LINK=ON `
+            -DYSFTP_BUILD_TESTS=OFF `
+            -DYSFTP_WARNINGS_AS_ERRORS=ON
+          cmake --build build --target ysftp
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build\ysftp.exe dist\ysftp-windows-x86_64.exe
+          .\dist\ysftp-windows-x86_64.exe --version
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ysftp-windows-x86_64.exe
+          path: dist/ysftp-windows-x86_64.exe
+
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-musl, build-macos]
-    if: always() && needs.build-linux-musl.result == 'success'
+    needs: [build-linux-musl, build-windows, build-macos]
+    if: always() && needs.build-linux-musl.result == 'success' && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

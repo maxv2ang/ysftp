@@ -1,12 +1,77 @@
 #include "ysftp/util/signal_handler.h"
 
+#ifdef _WIN32
+#include <windows.h>
+
+#include "absl/base/thread_annotations.h"
+#include "absl/synchronization/mutex.h"
+#else
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#endif
 
 namespace ysftp {
+
+#ifdef _WIN32
+
+namespace {
+
+struct WinSignalState {
+    absl::Mutex mu;
+    absl::Notification* active_cancel ABSL_GUARDED_BY(mu) = nullptr;
+};
+
+// Intentionally leaked singleton (Abseil TotW #140) so late console callbacks during shutdown
+// never touch a destroyed mutex.
+WinSignalState& GetWinSignalState() {
+    static auto* const instance = new WinSignalState();
+    return *instance;
+}
+
+BOOL WINAPI HandleConsoleCtrl(DWORD ctrl_type) {
+    if (ctrl_type != CTRL_C_EVENT && ctrl_type != CTRL_BREAK_EVENT &&
+        ctrl_type != CTRL_CLOSE_EVENT) {
+        return FALSE;
+    }
+    WinSignalState& state = GetWinSignalState();
+    absl::MutexLock lock(state.mu);
+    if (state.active_cancel != nullptr && !state.active_cancel->HasBeenNotified()) {
+        state.active_cancel->Notify();
+    }
+    return TRUE;
+}
+
+}  // namespace
+
+SignalInterruptWatcher::SignalInterruptWatcher() {
+    {
+        WinSignalState& state = GetWinSignalState();
+        absl::MutexLock lock(state.mu);
+        state.active_cancel = &cancel_;
+    }
+    handler_installed_ = (::SetConsoleCtrlHandler(&HandleConsoleCtrl, TRUE) != 0);
+}
+
+SignalInterruptWatcher::~SignalInterruptWatcher() {
+    Stop();
+}
+
+void SignalInterruptWatcher::Stop() {
+    if (handler_installed_) {
+        (void)::SetConsoleCtrlHandler(&HandleConsoleCtrl, FALSE);
+        handler_installed_ = false;
+    }
+    WinSignalState& state = GetWinSignalState();
+    absl::MutexLock lock(state.mu);
+    if (state.active_cancel == &cancel_) {
+        state.active_cancel = nullptr;
+    }
+}
+
+#else
 
 namespace {
 
@@ -99,5 +164,7 @@ void SignalInterruptWatcher::Stop() {
         read_fd_ = -1;
     }
 }
+
+#endif
 
 }  // namespace ysftp
