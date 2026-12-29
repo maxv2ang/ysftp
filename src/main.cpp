@@ -23,6 +23,7 @@
 #include "ysftp/transfer/progress.h"
 #include "ysftp/transfer/scheduler.h"
 #include "ysftp/util/logger.h"
+#include "ysftp/util/platform.h"
 #include "ysftp/util/signal_handler.h"
 #include "ysftp/version.h"
 
@@ -270,7 +271,10 @@ int SummarizeAndComputeExitCode(const ysftp::AppConfig& config,
 }
 
 int RunMain(int argc, char* argv[]) {
+#ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
+#endif
+    ysftp::InitConsole();
 
     const std::string banner = ysftp::BuildVersionBanner();
     switch (DetectEarlyCliAction(argc, argv)) {

@@ -86,6 +86,42 @@ jobs:
           ./build/ysftp --version
           ./build/ysftp --help
 
+  build-and-test-windows:
+    name: build-and-test (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure and build (MSVC static /MT)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DYSFTP_STATIC_LINK=ON `
+            -DYSFTP_BUILD_TESTS=ON `
+            -DYSFTP_FETCH_GTEST=ON `
+            -DYSFTP_WARNINGS_AS_ERRORS=ON
+          cmake --build build --target ysftp ysftp_tests
+
+      - name: Run unit tests
+        shell: pwsh
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Smoke test CLI binary and verify static CRT
+        shell: pwsh
+        run: |
+          .\build\ysftp.exe --version
+          .\build\ysftp.exe --help
+          $deps = dumpbin /dependents .\build\ysftp.exe
+          $deps
+          if ($deps -match "VCRUNTIME|MSVCP") {
+            Write-Error "Unexpected dynamic MSVC runtime dependency detected!"
+            exit 1
+          }
+
   sanitizers:
     name: sanitizers
     runs-on: ubuntu-latest

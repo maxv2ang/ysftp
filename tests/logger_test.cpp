@@ -10,6 +10,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/match.h"
 #include "absl/time/time.h"
+#include "ysftp/util/platform.h"
 
 namespace {
 
@@ -81,7 +82,7 @@ TEST(LoggerTest, ScopedLoggerWritesFilteredEntriesToFile) {
     {
         ysftp::LogOptions opts;
         opts.level = ysftp::LogLevel::kWarn;
-        opts.log_file = log_path.string();
+        opts.log_file = ysftp::PathToUtf8(log_path);
         opts.write_to_stderr = false;
 
         auto logger = ysftp::ScopedLogger::Init(opts);
@@ -106,7 +107,7 @@ TEST(LoggerTest, ScopedLoggerWritesFilteredEntriesToFile) {
     {
         ysftp::LogOptions opts;
         opts.level = ysftp::LogLevel::kDebug;
-        opts.log_file = log_path.string();
+        opts.log_file = ysftp::PathToUtf8(log_path);
         opts.write_to_stderr = false;
 
         auto logger = ysftp::ScopedLogger::Init(opts);

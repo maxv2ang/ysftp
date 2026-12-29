@@ -36,6 +36,7 @@ body:
         - Linux (built from source)
         - macOS Apple Silicon (arm64)
         - macOS Intel (x86_64)
+        - Windows x86_64 (static MSVC)
         - Other
     validations:
       required: true

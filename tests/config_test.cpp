@@ -10,6 +10,22 @@
 
 namespace {
 
+int SetTestEnv(const char* name, const char* value) {
+#ifdef _WIN32
+    return _putenv_s(name, value);
+#else
+    return ::setenv(name, value, 1);
+#endif
+}
+
+void UnsetTestEnv(const char* name) {
+#ifdef _WIN32
+    (void)_putenv_s(name, "");
+#else
+    (void)::unsetenv(name);
+#endif
+}
+
 TEST(ConfigTest, ParsesMinimalSingleServerWithImplicitServerBinding) {
     const char* yaml = R"(
 servers:
@@ -50,8 +66,8 @@ tasks:
 }
 
 TEST(ConfigTest, ParsesMultiServerAllAndEnvPasswordAndRedactsSummary) {
-    ASSERT_EQ(::setenv("YSFTP_TEST_PW", "super_secret_env_pw", 1), 0);
-    auto unset_pw = absl::MakeCleanup([] { ::unsetenv("YSFTP_TEST_PW"); });
+    ASSERT_EQ(SetTestEnv("YSFTP_TEST_PW", "super_secret_env_pw"), 0);
+    auto unset_pw = absl::MakeCleanup([] { UnsetTestEnv("YSFTP_TEST_PW"); });
 
     const char* yaml = R"(
 servers:
@@ -144,7 +160,7 @@ tasks:
     EXPECT_TRUE(absl::IsInvalidArgument(ysftp::ParseConfigFromString(bad_port).status()));
 
     // Missing environment variable
-    ::unsetenv("YSFTP_DEFINITELY_UNSET_VAR");
+    UnsetTestEnv("YSFTP_DEFINITELY_UNSET_VAR");
     const char* missing_env = R"(
 servers:
   a: { host: 1.1.1.1, user: u, password_env: YSFTP_DEFINITELY_UNSET_VAR }

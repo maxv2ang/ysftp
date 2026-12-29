@@ -29,7 +29,7 @@ public:
     SshSession& operator=(SshSession&& other) noexcept;
 
     LIBSSH2_SESSION* raw() const { return session_; }
-    int socket_fd() const { return socket_.fd(); }
+    SocketHandle socket_fd() const { return socket_.fd(); }
     absl::Duration io_timeout() const { return io_timeout_; }
     const absl::Notification* cancel_token() const { return cancel_; }
 

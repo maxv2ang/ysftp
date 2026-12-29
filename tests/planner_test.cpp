@@ -10,6 +10,7 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "ysftp/util/platform.h"
 
 namespace {
 
@@ -82,7 +83,7 @@ TEST(PlannerTest, ExpandsLocalDirectoryIntoParallelUploadAndEmptyDirCommands) {
         std::filesystem::remove_all(root, rm_ec);
     };
 
-    const ysftp::AppConfig cfg = MakeSampleConfig(root.string());
+    const ysftp::AppConfig cfg = MakeSampleConfig(ysftp::PathToUtf8(root));
     const auto plan = ysftp::TransferPlanner::BuildPlan(cfg, {"deploy_dir", ""});
     ASSERT_EQ(plan.size(), 2U);
 
@@ -127,6 +128,8 @@ TEST(PlannerTest, SingleFileUploadKeepsDestinationProbe) {
 TEST(PlannerTest, InfersSafeLocalDirFallbackNames) {
     EXPECT_EQ(ysftp::TransferPlanner::InferLocalDirFallbackName("/tmp/release/"), "release");
     EXPECT_EQ(ysftp::TransferPlanner::InferLocalDirFallbackName("/"), "");
+    EXPECT_EQ(ysftp::TransferPlanner::InferLocalDirFallbackName(R"(C:\tmp\release\)"), "release");
+    EXPECT_EQ(ysftp::TransferPlanner::InferLocalDirFallbackName(R"(C:\)"), "");
 }
 
 TEST(PlannerTest, HandlesNullPlannedTaskEntriesSafely) {

@@ -1,10 +1,9 @@
 #include "ysftp/util/logger.h"
 
-#include <unistd.h>
-
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,20 +23,13 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "ysftp/util/path_util.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
 namespace {
 
-struct FileCloser {
-    void operator()(std::FILE* f) const noexcept {
-        if (f != nullptr) {
-            std::fflush(f);
-            std::fclose(f);
-        }
-    }
-};
-using UniqueFile = std::unique_ptr<std::FILE, FileCloser>;
+using UniqueFile = std::unique_ptr<std::ofstream>;
 
 struct ConsoleSync {
     absl::Mutex mu;
@@ -100,7 +92,7 @@ class FormattedLogSink final : public absl::LogSink {
 public:
     FormattedLogSink(const LogOptions& options, UniqueFile file)
         : write_to_stderr_(options.write_to_stderr),
-          stderr_is_tty_(options.write_to_stderr && ::isatty(STDERR_FILENO) != 0),
+          stderr_is_tty_(options.write_to_stderr && IsStderrTty()),
           show_source_location_(options.show_source_location),
           has_file_(file != nullptr),
           file_(std::move(file)) {}
@@ -150,10 +142,10 @@ public:
         if (has_file_) {
             absl::MutexLock lock(file_mu_);
             if (file_ != nullptr) {
-                std::fwrite(file_line.data(), 1, file_line.size(), file_.get());
-                std::fputc('\n', file_.get());
+                file_->write(file_line.data(), static_cast<std::streamsize>(file_line.size()));
+                file_->put('\n');
                 if (level >= LogLevel::kWarn) {
-                    std::fflush(file_.get());
+                    file_->flush();
                 }
             }
         }
@@ -168,7 +160,7 @@ public:
         if (has_file_) {
             absl::MutexLock lock(file_mu_);
             if (file_ != nullptr) {
-                std::fflush(file_.get());
+                file_->flush();
             }
         }
     }
@@ -292,10 +284,12 @@ absl::StatusOr<ScopedLogger> ScopedLogger::Init(const LogOptions& options) {
     UniqueFile file;
     if (!options.log_file.empty()) {
         const std::string expanded_path = ExpandLocalTilde(options.log_file);
-        file.reset(std::fopen(expanded_path.c_str(), "ab"));
-        if (file == nullptr) {
+        errno = 0;
+        file = std::make_unique<std::ofstream>(PathFromUtf8(expanded_path),
+                                               std::ios::binary | std::ios::app);
+        if (!file->is_open()) {
             return absl::PermissionDeniedError(
-                absl::StrCat("Cannot open log file '", expanded_path, "': ", std::strerror(errno)));
+                absl::StrCat("Cannot open log file '", expanded_path, "': ", FormatErrno(errno)));
         }
     }
 

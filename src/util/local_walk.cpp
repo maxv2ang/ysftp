@@ -9,6 +9,7 @@
 #include "absl/strings/str_cat.h"
 #include "ysftp/util/glob.h"
 #include "ysftp/util/logger.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -23,9 +24,9 @@ std::string CanonicalKey(const std::filesystem::path& path) {
     std::error_code ec;
     const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
     if (ec) {
-        return path.lexically_normal().string();
+        return PathToUtf8(path.lexically_normal());
     }
-    return canon.string();
+    return PathToUtf8(canon);
 }
 
 }  // namespace
@@ -60,15 +61,15 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
         if (ec) {
             result.errors.push_back(LocalWalkError{
                 current.local_dir, absl::PermissionDeniedError(absl::StrCat(
-                                       "Cannot read local directory ", current.local_dir.string(),
-                                       ": ", ec.message()))});
+                                       "Cannot read local directory ",
+                                       PathToUtf8(current.local_dir), ": ", ec.message()))});
             continue;
         }
 
         std::sort(entries.begin(), entries.end(),
                   [](const std::filesystem::directory_entry& a,
                      const std::filesystem::directory_entry& b) {
-                      return a.path().filename().string() < b.path().filename().string();
+                      return PathToUtf8(a.path().filename()) < PathToUtf8(b.path().filename());
                   });
 
         bool has_children = false;
@@ -81,16 +82,16 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
             std::error_code st_ec;
             const std::filesystem::file_status sym_st = entry.symlink_status(st_ec);
             if (st_ec) {
-                YSFTP_LOG_DEBUG << "Skipping unreadable local entry " << entry.path().string()
+                YSFTP_LOG_DEBUG << "Skipping unreadable local entry " << PathToUtf8(entry.path())
                                 << ": " << st_ec.message();
                 continue;
             }
             if (std::filesystem::is_symlink(sym_st) && !options.follow_symlinks) {
-                YSFTP_LOG_DEBUG << "Skipping local symlink: " << entry.path().string();
+                YSFTP_LOG_DEBUG << "Skipping local symlink: " << PathToUtf8(entry.path());
                 continue;
             }
 
-            const std::string name = entry.path().filename().string();
+            const std::string name = PathToUtf8(entry.path().filename());
             const std::string rel =
                 current.rel_posix.empty() ? name : absl::StrCat(current.rel_posix, "/", name);
 
@@ -98,7 +99,7 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
                 options.follow_symlinks ? entry.status(st_ec) : sym_st;
             if (st_ec) {
                 YSFTP_LOG_DEBUG << "Skipping broken/unreadable local entry "
-                                << entry.path().string() << ": " << st_ec.message();
+                                << PathToUtf8(entry.path()) << ": " << st_ec.message();
                 continue;
             }
 
@@ -110,7 +111,7 @@ LocalWalkResult WalkLocalDirectory(const std::filesystem::path& root_dir,
                     const std::string key = CanonicalKey(entry.path());
                     if (!visited_dirs.insert(key).second) {
                         YSFTP_LOG_DEBUG << "Skipping cyclic local directory symlink: "
-                                        << entry.path().string();
+                                        << PathToUtf8(entry.path());
                         continue;
                     }
                 }

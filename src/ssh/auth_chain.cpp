@@ -17,6 +17,7 @@
 #include "ysftp/ssh/ssh_session.h"
 #include "ysftp/util/logger.h"
 #include "ysftp/util/path_util.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -78,7 +79,7 @@ absl::Status TryPublicKeyFileAuth(SshSession& ssh, absl::string_view user,
                                   absl::Time deadline) {
     const std::string pub_candidate = absl::StrCat(priv_key, ".pub");
     std::error_code ec;
-    const bool has_pub = std::filesystem::exists(pub_candidate, ec) && !ec;
+    const bool has_pub = std::filesystem::exists(PathFromUtf8(pub_candidate), ec) && !ec;
     const char* pub_path = has_pub ? pub_candidate.c_str() : nullptr;
 
     for (;;) {
@@ -227,7 +228,7 @@ public:
         for (absl::string_view key_tpl : kDefaultKeys) {
             const std::string key_path = ExpandLocalTilde(key_tpl);
             std::error_code ec;
-            if (!std::filesystem::exists(key_path, ec) || ec) {
+            if (!std::filesystem::exists(PathFromUtf8(key_path), ec) || ec) {
                 continue;
             }
             absl::Status st = TryPublicKeyFileAuth(*ctx.ssh, ctx.server->user, key_path,

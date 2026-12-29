@@ -1,7 +1,5 @@
 #include "ysftp/ssh/ssh_session.h"
 
-#include <sys/stat.h>
-
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -17,6 +15,7 @@
 #include "ysftp/ssh/auth_chain.h"
 #include "ysftp/ssh/libssh2_error.h"
 #include "ysftp/util/logger.h"
+#include "ysftp/util/platform.h"
 
 namespace ysftp {
 
@@ -140,12 +139,12 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
                     absl::StrCat("Failed to record new host key for ", host_entry));
             }
             if (!server.known_hosts_file.empty()) {
-                const std::filesystem::path kh_path(server.known_hosts_file);
+                const std::filesystem::path kh_path = PathFromUtf8(server.known_hosts_file);
                 const std::filesystem::path parent = kh_path.parent_path();
                 if (!parent.empty()) {
                     std::filesystem::create_directories(parent, ec);
                     if (!ec) {
-                        (void)::chmod(parent.c_str(), 0700);
+                        SetLocalPermissions(PathToUtf8(parent), 0700).IgnoreError();
                     }
                 }
                 const int write_rc = libssh2_knownhost_writefile(
@@ -155,7 +154,7 @@ absl::Status VerifyHostKey(SshSession& ssh, const ServerConfig& server) {
                                    << fingerprint << ") but failed to persist to "
                                    << server.known_hosts_file;
                 } else {
-                    (void)::chmod(server.known_hosts_file.c_str(), 0600);
+                    SetLocalPermissions(server.known_hosts_file, 0600).IgnoreError();
                     YSFTP_LOG_INFO << "Accepted and saved new host key for " << host_entry << " ("
                                    << fingerprint << ")";
                 }
@@ -331,7 +330,8 @@ absl::StatusOr<SshSession> SshSession::Connect(const ServerConfig& server,
     SshSession ssh(std::move(*sock), raw_session, server.io_timeout, cancel);
 
     for (;;) {
-        const int rc = libssh2_session_handshake(ssh.raw(), ssh.socket_fd());
+        const int rc =
+            libssh2_session_handshake(ssh.raw(), static_cast<libssh2_socket_t>(ssh.socket_fd()));
         if (rc == 0) {
             break;
         }
