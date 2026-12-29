@@ -52,7 +52,7 @@ jobs:
           python3 scripts/tidy.py --build-dir build --warnings-as-errors -j "$(nproc)"
 
   build-and-test:
-    name: build-and-test
+    name: build-and-test (ubuntu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
