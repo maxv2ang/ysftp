@@ -110,8 +110,10 @@ jobs:
           }
           Get-ChildItem Env: | ForEach-Object {
             if ($_.Name -ieq 'Path') {
-              $_.Value -split ';' | Where-Object { $_ -and -not $oldPaths.Contains($_) } |
-                Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $newPaths = @($_.Value -split ';' | Where-Object { $_ -and -not $oldPaths.Contains($_) })
+              # GitHub Actions prepends GITHUB_PATH lines one by one, so reverse to preserve order.
+              [array]::Reverse($newPaths)
+              $newPaths | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
             } elseif ($before[$_.Name] -cne $_.Value) {
               "$($_.Name)=$($_.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             }
@@ -121,6 +123,8 @@ jobs:
         shell: pwsh
         run: |
           cmake -S . -B build -G Ninja `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_BUILD_TYPE=Release `
             -DYSFTP_STATIC_LINK=ON `
             -DYSFTP_BUILD_TESTS=ON `
