@@ -147,4 +147,4 @@ sudo dnf install gtest-devel
 
 ## License
 
-This project is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`). Vendored third-party libraries under `third_party/` remain subject to their respective original open-source licenses.
+This project is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`). Vendored third-party libraries statically linked into `ysftp` remain subject to their respective open-source licenses; full copyright notices and license texts are collected in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

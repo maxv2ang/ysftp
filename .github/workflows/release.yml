@@ -118,14 +118,22 @@ jobs:
     if: always() && needs.build-linux-musl.result == 'success' && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          sparse-checkout: |
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+
       - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
+      - name: Include license notices and generate SHA256SUMS.txt
         run: |
+          cp LICENSE THIRD_PARTY_NOTICES.md release-assets/
+          cd release-assets
           ls -la
           sha256sum ysftp-* > SHA256SUMS.txt
 

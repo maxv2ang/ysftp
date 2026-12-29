@@ -147,4 +147,4 @@ sudo dnf install gtest-devel
 
 ## License
 
-本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE) 许可协议（`LicenseRef-MITNC-1.1`）。`third_party/` 中的各第三方依赖仍遵循其各自的原始开源许可协议。
+本项目采用 [MIT + No Capture License (MITNC-1.1)](LICENSE) 许可协议（`LicenseRef-MITNC-1.1`）。静态链接进 `ysftp` 的各第三方开源库仍遵循其各自的原始开源许可协议，完整版权声明与许可证原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
